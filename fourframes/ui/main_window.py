@@ -682,6 +682,12 @@ class MainWindow(QMainWindow):
                                         "Higher = falls back to the safeguard sooner (fewer warping artefacts)")
         self.interp_strict.valueChanged.connect(lambda _: self._interp_changed())
         self.interp_rows.append(sec.add(self.interp_strict))
+        self.interp_share = SliderSpin("In-between time", 10, 100, 5, 0, " %",
+                                       "How much of each gap the generated frames get. 100% = even split. "
+                                       "Lower keeps the real frames on screen longer, so the in-betweens only "
+                                       "soften the jump: a subtler effect than plain 2×.")
+        self.interp_share.valueChanged.connect(lambda _: self._interp_changed())
+        self.interp_rows.append(sec.add(self.interp_share))
         self.include_generated = QCheckBox("Frame export includes generated frames")
         self.include_generated.setToolTip("Individual frame export writes the whole interpolated sequence "
                                           "instead of only the four exposures")
@@ -848,6 +854,7 @@ class MainWindow(QMainWindow):
             set_combo(self.interp_safeguard, it.safeguard)
             self.interp_motion.setValue(it.max_motion * 100)
             self.interp_strict.setValue(it.strictness * 100)
+            self.interp_share.setValue(it.share * 100)
             self.include_generated.setChecked(p.export.include_generated)
             r = p.recon
             self.recon_enabled.setChecked(r.enabled)
@@ -1084,6 +1091,7 @@ class MainWindow(QMainWindow):
         it.safeguard = self.interp_safeguard.currentData()
         it.max_motion = self.interp_motion.value() / 100
         it.strictness = self.interp_strict.value() / 100
+        it.share = self.interp_share.value() / 100
         self.session.project.export.include_generated = self.include_generated.isChecked()
         if it.engine == "rife" and not rife_available():
             self.statusBar().showMessage("RIFE isn't installed yet: optical flow is used until you download it.", 8000)

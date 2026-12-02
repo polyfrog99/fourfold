@@ -572,3 +572,15 @@ def test_export_many_renders_once_and_reports_failures(tmp_path, monkeypatch):
     assert all(err is None for _, _, err in res[:3]) and res[3][2]
     assert Path(tmp_path / "a.gif").exists() and Path(tmp_path / "a.webp").exists()
     assert len(list((tmp_path / "fr").glob("*.png"))) == 4
+
+
+def test_interpolation_share_keeps_real_frames_longer():
+    tl = timeline(4, PlaybackSettings(duration_ms=200))
+    full, _ = expand_timeline(tl, 2, share=1.0)
+    half, _ = expand_timeline(tl, 2, share=0.4)
+    assert [ms for _, ms in full[:2]] == [100, 100]
+    assert [ms for _, ms in half[:2]] == [160, 40]
+    assert sum(ms for _, ms in half) == sum(ms for _, ms in tl)
+    tiny, _ = expand_timeline(timeline(4, PlaybackSettings(duration_ms=60)), 4, share=0.1)
+    assert min(ms for k, ms in tiny if isinstance(k, tuple)) >= 20  # GIF-safe
+    assert all(ms >= 10 for _, ms in tiny)

@@ -42,6 +42,8 @@ class InterpSettings:
     safeguard: str = "blend"        # what unreliable areas do
     max_motion: float = 0.10        # motion beyond this fraction of the long side is not interpolated
     strictness: float = 0.5         # 0..1: how readily inconsistent motion falls back to the safeguard
+    share: float = 1.0              # 0.1..1: share of each gap given to generated frames (1 = even split);
+                                    # lower = real frames stay longer, in-betweens just soften the jump
     work_size: int = 1280           # resolution used to measure motion
 
     def to_dict(self):
@@ -58,7 +60,10 @@ class InterpSettings:
 
 # ----------------------------------------------------------------------------- timeline
 
-def expand_timeline(timeline, factor: int, loop: bool = True):
+MIN_GEN_MS = 20  # GIF players treat shorter frames as 100 ms, so never go below this
+
+
+def expand_timeline(timeline, factor: int, loop: bool = True, share: float = 1.0):
     """Insert generated frames between consecutive entries of one playback cycle.
 
     Returns (entries, pairs): ``entries`` is a list of (key, ms) where key is either an int
@@ -75,14 +80,15 @@ def expand_timeline(timeline, factor: int, loop: bool = True):
             out.append((a, ms))
             continue
         b = timeline[nxt % n][0]
-        step = ms / factor
-        # the real frame keeps its share plus any hold time beyond the base duration
         if a == b:
             out.append((a, ms))
             continue
-        out.append((a, max(10, int(round(step)))))
+        # generated frames get `share` of their even split; the real frame keeps the rest
+        gen = max(MIN_GEN_MS, int(round(ms / factor * float(min(1.0, max(0.05, share))))))
+        gen = min(gen, max(MIN_GEN_MS, (ms - 10) // (factor - 1)))
+        out.append((a, max(10, ms - gen * (factor - 1))))
         for i in range(1, factor):
-            out.append(((a, b, i / factor), max(10, int(round(step)))))
+            out.append(((a, b, i / factor), gen))
         pairs.add((a, b))
     return out, sorted(pairs)
 
@@ -209,7 +215,7 @@ def generate(frames: list[np.ndarray], timeline, s: InterpSettings, loop=True, p
     Returns (images, new_timeline) where images = the original frames followed by generated
     ones, and new_timeline = [(index into images, ms)].
     """
-    entries, pairs = expand_timeline(timeline, s.factor, loop)
+    entries, pairs = expand_timeline(timeline, s.factor, loop, getattr(s, "share", 1.0))
     images = list(frames)
     if not pairs:
         return images, [(k, ms) for k, ms in entries]

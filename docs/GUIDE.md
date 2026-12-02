@@ -234,6 +234,10 @@ Interpolation adds generated frames between the real ones for a smoother look. I
 - **Max motion**: movement larger than this, as a percentage of the frame's long side, isn't interpolated
   but falls back as above.
 - **Strictness**: higher falls back sooner, with fewer warping artefacts and less smoothing.
+- **In-between time**: how much of each gap the generated frames get. At 100% the time is split evenly. At
+  30–50% the real exposures stay on screen most of the time and the in-betweens only flash briefly to
+  soften the jump: a subtler effect than plain 2×. Generated frames never go below 20 ms, because GIF
+  players slow down shorter frames.
 - Tick **Interpolated** under the preview to compare with the plain four frames.
 
 ---
