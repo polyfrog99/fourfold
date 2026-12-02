@@ -284,6 +284,10 @@ def test_project_roundtrip_and_session(tmp_path):
     assert np.allclose(s2.matrices()[1], s.matrices()[1])
 
 
+def test_average_reference_is_default():
+    assert AlignSettings().reference == -1 and Project().align.reference == -1
+
+
 def test_average_reference_reduces_largest_correction():
     base = scene(seed=7)
     size = (base.shape[1], base.shape[0])
@@ -294,6 +298,7 @@ def test_average_reference_reduces_largest_correction():
     s.project.source_mode = "separate"
     s.project.split.order = ["1", "2", "3", "4"]
     s.project.align.method = "euclidean"
+    s.project.align.reference = 0
     s.run_alignment()
     area = lambda r: (r[2] - r[0]) * (r[3] - r[1])
     fixed = area(s.crop_rect())
