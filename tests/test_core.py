@@ -284,8 +284,9 @@ def test_project_roundtrip_and_session(tmp_path):
     assert np.allclose(s2.matrices()[1], s.matrices()[1])
 
 
-def test_average_reference_is_default():
-    assert AlignSettings().reference == -1 and Project().align.reference == -1
+def test_defaults():
+    p = Project()
+    assert p.align.reference == -1 and p.align.strategy == "sequential" and p.recon.enabled
 
 
 def test_average_reference_reduces_largest_correction():
@@ -299,6 +300,8 @@ def test_average_reference_reduces_largest_correction():
     s.project.split.order = ["1", "2", "3", "4"]
     s.project.align.method = "euclidean"
     s.project.align.reference = 0
+    s.project.align.strategy = "reference"
+    s.project.recon.enabled = False
     s.run_alignment()
     area = lambda r: (r[2] - r[0]) * (r[3] - r[1])
     fixed = area(s.crop_rect())

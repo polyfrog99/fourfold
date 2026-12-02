@@ -37,7 +37,7 @@ ORIGINAL, INPAINT, UNRESOLVED = 0, 5, 6  # 1..4 = donor frame index + 1
 
 @dataclass
 class ReconSettings:
-    enabled: bool = False
+    enabled: bool = True
     donor: str = "best"
     donor_frame: int = 0            # used when donor == "frame"
     confidence: float = 0.55        # 0..1, higher = stricter (fewer, safer donor pixels)

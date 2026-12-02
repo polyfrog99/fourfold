@@ -29,7 +29,7 @@ class AlignSettings:
     enabled: bool = True
     method: str = "similarity"
     reference: int = -1              # index into the playback order; -1 = average of all frames
-    strategy: str = "reference"      # "reference": all vs reference, "sequential": chain neighbours
+    strategy: str = "sequential"     # "reference": all vs reference, "sequential": chain neighbours
     strength: float = 1.0            # 0..1 scales the transform towards identity
     max_shift: float = 0.15          # fraction of the frame's longer side
     max_rotation: float = 8.0        # degrees
