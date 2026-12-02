@@ -187,6 +187,7 @@ class MainWindow(QMainWindow):
         self.frame_list.setMinimumWidth(215)
         self.frame_list.model().rowsMoved.connect(self._order_from_list)
         self.frame_list.currentRowChanged.connect(self._select_frame)
+        self.frame_list.itemChanged.connect(self._frame_use_changed)
         ll.addWidget(self.frame_list, 1)
         hb = QHBoxLayout()
         b = QPushButton("Reverse")
@@ -1208,15 +1209,40 @@ class MainWindow(QMainWindow):
                 frames = []
             ids = self.session.project.source_ids()
             ref = self.session.fixed_ref()
+            skip = set(self.session.project.skip)
             for i, f in enumerate(frames):
                 small, _ = downscale(f, 220)
-                item = QListWidgetItem(QIcon(QPixmap.fromImage(to_qimage(small))),
-                                       f"{i + 1} · {self._id_label(ids[i])}" + ("  (reference)" if i == ref else ""))
+                used = ids[i] not in skip
+                label = f"{i + 1} · {self._id_label(ids[i])}"
+                label += "  (reference)" if i == ref and used else "" if used else "  (not used)"
+                item = QListWidgetItem(QIcon(QPixmap.fromImage(to_qimage(small))), label)
                 item.setData(Qt.UserRole, ids[i])
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                item.setCheckState(Qt.Checked if used else Qt.Unchecked)
+                item.setToolTip("Untick to leave this frame out (for example a blank frame from a stuck shutter). "
+                                "At least two frames must stay in use.")
                 self.frame_list.addItem(item)
             self.frame_list.setCurrentRow(self.selected)
         self.frame_list.blockSignals(False)
         self._thumbs_busy = False
+
+    def _frame_use_changed(self, item):
+        if getattr(self, "_thumbs_busy", False):
+            return
+        sid = item.data(Qt.UserRole)
+        p = self.session.project
+        skip = [x for x in p.skip if x != sid]
+        if item.checkState() != Qt.Checked:
+            skip.append(sid)
+        if len(set(p.source_ids()) - set(skip)) < 2:
+            self.statusBar().showMessage("At least two frames must stay in use.", 6000)
+            QTimer.singleShot(0, self._refresh_thumbs)
+            return
+        if skip == p.skip:
+            return
+        p.skip = skip
+        QTimer.singleShot(0, self._refresh_thumbs)
+        self._changed("align_est")
 
     @staticmethod
     def _id_label(sid: str) -> str:
@@ -1736,7 +1762,7 @@ class MainWindow(QMainWindow):
             self.frame_label.setText(f"Frame {idx + 1} ({self._id_label(sid)}) · {ms} ms")
         else:
             self.frame_label.setText(f"Generated frame · {ms} ms")
-        if self._fill_stats is not None and real:
+        if self._fill_stats is not None and real and self._fill_stats[idx] is not None:
             st = self._fill_stats[idx]
             self.fill_label.setText(f"Frame {idx + 1}: {st.donor * 100:.1f}% borrowed · {st.inpainted * 100:.1f}% "
                                     f"inpainted · {st.unresolved * 100:.1f}% empty")
@@ -1989,11 +2015,14 @@ class MainWindow(QMainWindow):
         d = json.loads(snap)
         cache = self.session.project.cached_alignment
         old_split = self.session.project.split.to_dict()
+        old_skip = list(self.session.project.skip)
         p = Project.from_dict(d)
         p.cached_alignment = cache
         self.session.project = p
         if p.split.to_dict() != old_split:
             self.session.invalidate()
+            self._refresh_thumbs()
+        elif p.skip != old_skip:
             self._refresh_thumbs()
         self.sync_ui_from_project()
         self._align_timer.start()
@@ -2144,6 +2173,7 @@ class MainWindow(QMainWindow):
         fresh.source_mode, fresh.scan_path, fresh.frame_paths = p.source_mode, p.scan_path, p.frame_paths
         fresh.split = p.split
         fresh.cached_alignment = p.cached_alignment
+        fresh.skip = list(p.skip)
         self.session.project = fresh
         self.sync_ui_from_project()
         self._changed("align_est")

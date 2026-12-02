@@ -17,7 +17,7 @@ desktop app built around the same idea.
 ## Features
 
 - **Import**: a 2×2 scan with automatic split and gutter detection, or four separate frames. 8/16-bit JPEG,
-  TIFF, PNG and JPEG XL.
+  TIFF, PNG and JPEG XL. Untick a frame to leave it out, for example after a stuck shutter.
 - **Alignment**: translation, Euclidean, similarity, affine or homography. Robust to moving subjects, with
   sub-pixel refinement, an average or chosen reference, limits, a *Strength* control, an anchor region and
   manual adjustment.

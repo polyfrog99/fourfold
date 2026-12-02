@@ -46,6 +46,7 @@ bottom-right → top-right**. Fourfold uses that order by default.
 | Gap (left/right, top/bottom) | Width of the unexposed strip between frames. It is removed from both sides. |
 | Outer border | Trims the scan's outer edge, such as the film rebate or scanner edge. |
 | Frame order | Drag the thumbnails on the left to reorder. *Reverse* and *Default order* are below them. |
+| Use this frame | Untick a thumbnail's box to leave that frame out, for example a blank or double exposure from a stuck shutter. Alignment, crop, fill, interpolation, playback and export then work with the remaining frames. At least two must stay in use. |
 
 You can drag the split lines directly on the Split tab.
 

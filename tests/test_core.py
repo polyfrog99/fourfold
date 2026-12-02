@@ -584,3 +584,42 @@ def test_interpolation_share_keeps_real_frames_longer():
     tiny, _ = expand_timeline(timeline(4, PlaybackSettings(duration_ms=60)), 4, share=0.1)
     assert min(ms for k, ms in tiny if isinstance(k, tuple)) >= 20  # GIF-safe
     assert all(ms >= 10 for _, ms in tiny)
+
+
+def test_skip_a_frame_everywhere(tmp_path):
+    from fourframes.core.project import export_project
+    base = scene(seed=31)
+    size = (base.shape[1], base.shape[0])
+    Hs = [compose(Params(tx=0.01 * i, ty=-0.008 * i), size) for i in range(4)]
+    frames = [warp(base, H) for H in Hs]
+    frames[0] = np.zeros_like(base)  # stuck shutter: blank first frame
+    s = Session()
+    s.files = {str(i + 1): f for i, f in enumerate(frames)}
+    s.project.source_mode = "separate"
+    s.project.split.order = ["1", "2", "3", "4"]
+    s.project.skip = ["1"]
+    assert s.project.active() == [1, 2, 3]
+    assert [i for i, _ in s.timeline()] == [1, 2, 3]
+    s.project.playback.mode = "pingpong"
+    assert [i for i, _ in s.timeline()] == [1, 2, 3, 2]
+    s.project.playback.mode = "forward"
+    res = s.run_alignment()
+    assert res[0].note == "skipped" and all(r.confidence > 0.5 for r in res[1:])
+    # the blank frame doesn't shrink the crop or count for coverage
+    s.project.recon.enabled = False
+    assert s.coverage() > 0.999
+    s.project.recon.enabled = True
+    s.project.interpolation.enabled = True
+    s.project.export.format = "frames"
+    s.project.export.include_generated = True
+    paths = export_project(s, str(tmp_path / "f"), "x")
+    assert len(paths) == 6  # 3 real + 3 generated
+    imgs = [load_image(p) for p in paths]
+    assert all(im.mean() > 20 for im in imgs)  # nothing from the blank frame
+    s.project.export.include_generated = False
+    assert len(export_project(s, str(tmp_path / "g"), "x")) == 3
+    # never fewer than two frames
+    s.project.skip = ["1", "2", "3"]
+    assert s.project.active() == [0, 1, 2, 3]
+    d = s.project.to_dict()
+    assert Project.from_dict(d).skip == ["1", "2", "3"]

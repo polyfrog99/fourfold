@@ -559,15 +559,25 @@ def estimate_pair(ref_img: np.ndarray, mov_img: np.ndarray, s: AlignSettings) ->
 
 
 def estimate_all(frames: list[np.ndarray], s: AlignSettings, progress=None, cancelled=None) -> list[AlignResult]:
-    """Estimate raw transforms for every frame into the reference frame's pixel grid."""
+    """Estimate raw transforms for every frame into the reference frame's pixel grid.
+    Frames listed in ``s.skip`` (playback positions) are left out: identity, not measured."""
     n = len(frames)
-    r = int(np.clip(s.reference, 0, n - 1))
+    skip = set(getattr(s, "skip", []) or [])
+    act = [i for i in range(n) if i not in skip] or list(range(n))
+    r = int(np.clip(estimation_reference(s), 0, n - 1))
+    if r not in act:
+        r = act[0]
     results: list[AlignResult | None] = [None] * n
+    for i in range(n):
+        if i not in act:
+            results[i] = AlignResult(matrix=np.eye(3), method=s.method, confidence=0.0, note="skipped")
     results[r] = AlignResult(matrix=np.eye(3), method=s.method, confidence=1.0, note="reference frame")
-    if s.strategy == "sequential":
-        order = [(i, i - 1) for i in range(r + 1, n)] + [(i, i + 1) for i in range(r - 1, -1, -1)]
+    k = act.index(r)
+    if s.strategy == "sequential":  # chain through neighbouring frames that are in use
+        order = [(act[m], act[m - 1]) for m in range(k + 1, len(act))] + \
+                [(act[m], act[m + 1]) for m in range(k - 1, -1, -1)]
     else:
-        order = [(i, r) for i in range(n) if i != r]
+        order = [(i, r) for i in act if i != r]
     done = 0
     for i, j in order:
         if cancelled and cancelled():

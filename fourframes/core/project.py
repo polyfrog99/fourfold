@@ -14,7 +14,7 @@ import numpy as np
 
 from . import alignment as al
 from .alignment import AlignSettings, ManualAdjust, AlignResult
-from .animation import PlaybackSettings, timeline
+from .animation import PlaybackSettings, timeline, sequence
 from .canvas import CropSettings, compute_crop, coverage
 from .export import ExportSettings, export_animation, export_frames
 from .imageio import load_image, downscale
@@ -43,6 +43,7 @@ class Project:
     export: ExportSettings = field(default_factory=ExportSettings)
     interp: str = "lanczos"
     cached_alignment: dict = field(default_factory=dict)  # saved so reopening a project is instant
+    skip: list = field(default_factory=list)     # source ids left out (e.g. a frame from a stuck shutter)
 
     # ---- serialisation
     def to_dict(self) -> dict:
@@ -62,6 +63,7 @@ class Project:
             "export": self.export.to_dict(),
             "interp": self.interp,
             "cached_alignment": self.cached_alignment,
+            "skip": list(self.skip),
         }
 
     @classmethod
@@ -81,6 +83,7 @@ class Project:
         p.export = ExportSettings.from_dict(d.get("export"))
         p.interp = d.get("interp", "lanczos")
         p.cached_alignment = d.get("cached_alignment") or {}
+        p.skip = list(d.get("skip") or [])
         return p
 
     def settings_only(self) -> dict:
@@ -116,6 +119,12 @@ class Project:
         """Frame identities in playback order (quadrant names, or file numbers)."""
         return list(self.split.order)
 
+    def active(self) -> list[int]:
+        """Playback positions of the frames in use (at least two; skipping more is ignored)."""
+        skip = set(self.skip)
+        idx = [i for i, sid in enumerate(self.source_ids()) if sid not in skip]
+        return idx if len(idx) >= 2 else list(range(len(self.source_ids())))
+
     def adjust_for(self, sid: str) -> ManualAdjust:
         return self.manual.setdefault(sid, ManualAdjust())
 
@@ -141,6 +150,27 @@ def make_preset(project: Project) -> dict:
                              "interp")}
     out["recon"] = {k: v for k, v in out["recon"].items() if k != "strokes"}
     return out
+
+
+def reconstruct_active(frames, settings: ReconSettings, strokes, active, analysis=None, cancelled=None):
+    """Reconstruct using only the frames in ``active``; skipped frames pass through untouched."""
+    import copy
+    n = len(frames)
+    if len(active) == n:
+        return reconstruct(frames, settings, strokes, analysis=analysis, cancelled=cancelled)
+    st = copy.deepcopy(settings)
+    if st.donor == "frame":
+        if st.donor_frame in active:
+            st.donor_frame = active.index(st.donor_frame)
+        else:
+            st.donor = "best"
+    sub = [frames[i] for i in active]
+    sub_strokes = [strokes[i] for i in active] if strokes is not None else None
+    out, maps, stats = reconstruct(sub, st, sub_strokes, analysis=analysis, cancelled=cancelled)
+    full_out, full_maps, full_stats = list(frames), [np.zeros(frames[0].shape[:2], np.uint8)] * n, [None] * n
+    for k, i in enumerate(active):
+        full_out[i], full_maps[i], full_stats[i] = out[k], maps[k], stats[k]
+    return full_out, full_maps, full_stats
 
 
 class Session:
@@ -169,6 +199,7 @@ class Session:
         if detect:
             self.project.split = detect_split(img)
         self.project.manual = {}
+        self.project.skip = []
         self.invalidate()
 
     def load_frames(self, paths: list[str]):
@@ -182,6 +213,7 @@ class Session:
         self.files = {str(i + 1): im for i, im in enumerate(imgs)}
         self.project.split.order = ["1", "2", "3", "4"]
         self.project.manual = {}
+        self.project.skip = []
         self.invalidate()
 
     def reload_sources(self):
@@ -221,7 +253,9 @@ class Session:
 
     def ref_index(self) -> int:
         """Frame whose pixel grid defines the output canvas (the measured reference)."""
-        return int(np.clip(al.estimation_reference(self.project.align), 0, 3))
+        r = int(np.clip(al.estimation_reference(self.project.align), 0, 3))
+        act = self.project.active()
+        return r if r in act else act[0]
 
     def fixed_ref(self) -> int | None:
         """Index of the frame that stays perfectly still, or None with the 'average' reference."""
@@ -251,7 +285,7 @@ class Session:
         p = self.project
         src = p.scan_path if p.source_mode == "grid" else "|".join(p.frame_paths)
         split = p.split.to_dict() if p.source_mode == "grid" else {"order": p.split.order}
-        return repr((src, sorted(split.items()), p.align.key()))
+        return repr((src, sorted(split.items()), p.align.key(), self.project.active()))
 
     def alignment_ready(self) -> bool:
         return not self.project.align.enabled or self._align_key() in self._align_results
@@ -259,7 +293,11 @@ class Session:
     def alignment_inputs(self):
         """Snapshot for running alignment on a worker thread while the UI keeps changing settings."""
         import copy
-        return self._align_key(), list(self.frames()), copy.deepcopy(self.project.align)
+        st = copy.deepcopy(self.project.align)
+        if st.reference >= 0:
+            st.reference = self.ref_index()
+        st.skip = [i for i in range(4) if i not in self.project.active()]
+        return self._align_key(), list(self.frames()), st
 
     def store_alignment(self, key, results):
         self._align_results[key] = results
@@ -284,7 +322,8 @@ class Session:
         average = p.align.reference < 0 and res is not None
         if average:
             # express every frame relative to the mean position, so each correction is as small as possible
-            A_inv = np.linalg.inv(al.average_transform(raws, ref_size))
+            act = self.project.active()
+            A_inv = np.linalg.inv(al.average_transform([raws[i] for i in act], ref_size))
             raws = [A_inv @ r for r in raws]
         out = []
         for i, sid in enumerate(p.source_ids()):
@@ -305,8 +344,9 @@ class Session:
             r = self.ref_index()
             ps = [f.shape[1] / full[0] for f, full in zip(frames, self.frame_sizes())]
             gs = []
+            act = self.project.active()
             for i, (f, M) in enumerate(zip(frames, mats)):
-                if i == r:
+                if i == r or i not in act:
                     gs.append(np.ones(3))
                     continue
                 Mp = np.diag([ps[r], ps[r], 1]) @ M @ np.diag([1 / ps[i], 1 / ps[i], 1])
@@ -318,16 +358,20 @@ class Session:
     def crop_rect(self, mats=None) -> tuple[int, int, int, int]:
         mats = mats if mats is not None else self.matrices()
         r = self.project.recon
-        if r.enabled and r.min_cover < 4:
-            return compute_crop(self.frame_sizes(), mats, self.ref_size(), self.project.crop,
+        act = self.project.active()
+        sizes = [self.frame_sizes()[i] for i in act]
+        mats = [mats[i] for i in act]
+        if r.enabled and r.min_cover < len(act):
+            return compute_crop(sizes, mats, self.ref_size(), self.project.crop,
                                 min_cover=r.min_cover, grow=r.max_distance * max(self.ref_size()))
-        return compute_crop(self.frame_sizes(), mats, self.ref_size(), self.project.crop)
+        return compute_crop(sizes, mats, self.ref_size(), self.project.crop)
 
     def coverage(self, mats=None, rect=None) -> float:
         """Fraction of the output covered by all four frames (the rest needs filling or stays empty)."""
         mats = mats if mats is not None else self.matrices()
         rect = rect or self.crop_rect(mats)
-        return coverage(self.frame_sizes(), mats, self.ref_size(), rect)
+        act = self.project.active()
+        return coverage([self.frame_sizes()[i] for i in act], [mats[i] for i in act], self.ref_size(), rect)
 
     def background(self):
         """Colour (0..1 RGB) for areas with no picture, or None to keep them transparent."""
@@ -344,8 +388,8 @@ class Session:
         if not r.enabled:
             self.last_fill = None
             return frames
-        out, maps, stats = reconstruct(frames, r, self._stroke_maps(frames[0].shape, rect, scale),
-                                       analysis=analysis, cancelled=cancelled)
+        out, maps, stats = reconstruct_active(frames, r, self._stroke_maps(frames[0].shape, rect, scale),
+                                              self.project.active(), analysis, cancelled)
         self.last_fill = (maps, stats)
         return out
 
@@ -375,14 +419,16 @@ class Session:
         import copy
         key = (rect, round(scale, 6), frames[0].shape, tuple(np.round(np.concatenate(
             [m.ravel() for m in self.matrices()]), 4)), self.project.match_exposure)
+        act = self.project.active()
+        key = key + (tuple(act),)
         if self._analysis is None or self._analysis[0] != key:
-            self._analysis = (key, Analysis(frames))
+            self._analysis = (key, Analysis([frames[i] for i in act]))
         analysis = self._analysis[1]
         settings = copy.deepcopy(self.project.recon)
         strokes = self._stroke_maps(frames[0].shape, rect, scale)
 
         def run(progress=None, cancelled=None):
-            return reconstruct(frames, settings, strokes, analysis=analysis, cancelled=cancelled)
+            return reconstruct_active(frames, settings, strokes, act, analysis, cancelled)
         return run
 
     def render_full(self, progress=None, cancelled=None) -> list[np.ndarray]:
@@ -406,7 +452,13 @@ class Session:
         return out
 
     def timeline(self):
-        return timeline(4, self.project.playback)
+        """One playback cycle as (frame index, ms); skipped frames are left out."""
+        act = self.project.active()
+        if len(act) == 4:
+            return timeline(4, self.project.playback)
+        pb = self.project.playback
+        hold = list(pb.hold_ms) + [0] * 4
+        return [(act[k], max(10, int(pb.duration_ms) + int(hold[act[k]]))) for k in sequence(len(act), pb.mode)]
 
     def sequence(self, frames, progress=None, cancelled=None, settings=None):
         """Images and playback timeline, with generated in-between frames when interpolation is on.
@@ -447,7 +499,7 @@ def _write_export(sess: "Session", frames, images, tl, interp, settings: ExportS
         if interp and settings.include_generated:
             # every image in playback order (one loop), so the folder can be used as an image sequence
             return export_frames([images[i] for i, _ in tl], target, stem, settings, bg)
-        return export_frames(frames, target, stem, settings, bg)
+        return export_frames([frames[i] for i in project.active()], target, stem, settings, bg)
     return export_animation(images, tl, target, settings, bg,
                             loop_count=project.playback.loop_count,
                             video_repeats=project.playback.video_repeats,
