@@ -16,14 +16,14 @@ from . import alignment as al
 from .alignment import AlignSettings, ManualAdjust, AlignResult
 from .animation import PlaybackSettings, timeline
 from .canvas import CropSettings, compute_crop, coverage
-from .export import ExportSettings
+from .export import ExportSettings, export_animation, export_frames
 from .imageio import load_image, downscale
 from .importer import SplitSettings, split_grid, detect_split, quadrant_rects
 from .render import canvas_matrix, warp_rgba, exposure_gains
 from .reconstruction import ReconSettings, reconstruct, rasterize_strokes, Analysis
 
 PROJECT_VERSION = 1
-BACKGROUNDS = {"black": (0, 0, 0), "white": (1, 1, 1), "grey": (0.5, 0.5, 0.5)}
+BACKGROUNDS = {"black": (0, 0, 0), "white": (1, 1, 1), "grey": (0.5, 0.5, 0.5), "transparent": None}
 
 
 @dataclass
@@ -324,6 +324,10 @@ class Session:
         rect = rect or self.crop_rect(mats)
         return coverage(self.frame_sizes(), mats, self.ref_size(), rect)
 
+    def background(self):
+        """Colour (0..1 RGB) for areas with no picture, or None to keep them transparent."""
+        return BACKGROUNDS.get(self.project.crop.background, (0, 0, 0))
+
     def _stroke_maps(self, shape, rect, scale):
         r = self.project.recon
         if not r.strokes:
@@ -398,3 +402,24 @@ class Session:
 
     def timeline(self):
         return timeline(4, self.project.playback)
+
+
+def export_project(session: "Session", target: str, stem: str = "frame", progress=None, cancelled=None):
+    """Render at full resolution and export with the project's settings. Runs on a worker thread,
+    so it works on a snapshot of the project."""
+    import copy
+    project = copy.deepcopy(session.project)
+    sess = Session(project)
+    sess.scan, sess.files, sess._align_results = session.scan, session.files, session._align_results
+
+    def prog(a, b):
+        return (lambda v: progress(a + v * (b - a))) if progress else None
+
+    frames = sess.render_full(progress=prog(0.0, 0.5), cancelled=cancelled)
+    bg = sess.background()
+    if project.export.format == "frames":
+        return export_frames(frames, target, stem, project.export, bg)
+    return export_animation(frames, sess.timeline(), target, project.export, bg,
+                            loop_count=project.playback.loop_count,
+                            video_repeats=project.playback.video_repeats,
+                            progress=prog(0.5, 1.0), cancelled=cancelled)

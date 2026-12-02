@@ -23,7 +23,7 @@ from ..core.export import FORMATS, export_animation, export_frames, format_avail
 from ..core.imageio import IMAGE_EXTENSIONS, downscale, to_uint8
 from ..core.importer import detect_split, DEFAULT_ORDER
 from ..core.project import Project, Session, apply_preset, make_preset
-from ..core.render import canvas_matrix, warp_rgba
+from ..core.render import canvas_matrix, warp_rgba, flatten
 from ..core.reconstruction import DONOR_MODES, INPAINT, UNRESOLVED
 from .widgets import ImageView, Section, SliderSpin, to_qimage, draw_dashed_rect
 from . import workers
@@ -309,7 +309,7 @@ class MainWindow(QMainWindow):
         pv_lay.addLayout(ctrl)
         tools = QHBoxLayout()
         tools.setContentsMargins(6, 0, 6, 6)
-        self.show_fillmap = QCheckBox("Show fill map")
+        self.show_fillmap = QCheckBox("Show fill map (green = borrowed, yellow = inpainted, red = empty)")
         self.show_fillmap.setToolTip("Tint reconstructed areas: green = taken from another frame, "
                                      "yellow = inpainted, red = left empty")
         self.show_fillmap.toggled.connect(lambda _: self._show_play_frame())
@@ -556,8 +556,10 @@ class MainWindow(QMainWindow):
         g.addWidget(self.offset_x, 1, 0, 1, 4)
         g.addWidget(self.offset_y, 2, 0, 1, 4)
         sec.add(self.fixed_box)
-        self.background = combo({"black": "Black", "white": "White", "grey": "Grey"},
-                                "Fill for empty areas in formats without transparency")
+        self.background = combo({"black": "Black", "white": "White", "grey": "Grey",
+                                 "transparent": "Transparent (PNG/TIFF/WebP)"},
+                                "What appears where no frame (and no reconstruction) has picture. "
+                                "Video and GIF use black when Transparent is chosen.")
         self.background.currentIndexChanged.connect(lambda _: self._crop_changed())
         sec.add(row("Empty areas", self.background))
         self.interp = combo({"lanczos": "Lanczos (sharpest)", "cubic": "Bicubic", "linear": "Bilinear (softest)"},
@@ -958,8 +960,6 @@ class MainWindow(QMainWindow):
         r.inpaint_size = self.inpaint_size.value() / 100
         r.add_grain = self.recon_grain.isChecked()
         self._update_visibility()
-        if r.enabled and self.tabs.currentIndex() != 2:
-            self.show_fillmap.setChecked(True)
         self._changed("recon")
 
     def _manual_from_auto(self):
@@ -1513,6 +1513,10 @@ class MainWindow(QMainWindow):
             img = self._preview[idx]
             if self.show_fillmap.isChecked() and self._fill_maps is not None:
                 img = self._tint(img, self._fill_maps[idx])
+            else:
+                bg = self.session.background()
+                if bg is not None:  # show exactly what the export will contain
+                    img = flatten(img, bg)
             self.preview_view.set_image(img)
         sid = self.session.project.source_ids()[idx]
         self.frame_label.setText(f"Frame {idx + 1} ({self._id_label(sid)}) · {ms} ms")
@@ -1934,21 +1938,11 @@ class MainWindow(QMainWindow):
                 return
             if not target.lower().endswith(ext):
                 target += ext
-        import copy
-        project = copy.deepcopy(s.project)
+        from ..core.project import export_project
         stem = base.stem
 
         def run(progress, cancelled):
-            sess = Session(project)
-            sess.scan, sess.files, sess._align_results = s.scan, s.files, s._align_results
-            frames = sess.render_full(progress=lambda v: progress(v * 0.5), cancelled=cancelled)
-            bg = sess.background()
-            if project.export.format == "frames":
-                return export_frames(frames, target, stem, project.export, bg)
-            return export_animation(frames, sess.timeline(), target, project.export, bg,
-                                    loop_count=project.playback.loop_count,
-                                    video_repeats=project.playback.video_repeats,
-                                    progress=lambda v: progress(0.5 + v * 0.5), cancelled=cancelled)
+            return export_project(s, target, stem, progress, cancelled)
 
         job = workers.Job(run)
         job.signals.progress.connect(self._job_progress)

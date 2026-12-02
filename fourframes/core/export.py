@@ -233,10 +233,10 @@ def export_animation(frames_rgba: list[np.ndarray], timeline, path: str, s: Expo
     any_alpha = any(f[:, :, 3].min() < f[:, :, 3].max() for f in frames_rgba)
     for f in frames_rgba:
         f = _resize(f, s.max_width)
-        if fmt == "webp" and any_alpha:
+        if fmt == "webp" and any_alpha and background is None:
             f = to_uint8(f)  # keep transparency
         else:
-            f = flatten(f, background)
+            f = flatten(f, background if background is not None else (0, 0, 0))
             if fmt in ("gif", "webp"):
                 f = to_uint8(f)
         frames.append(np.ascontiguousarray(f))
@@ -282,8 +282,11 @@ def export_frames(frames_rgba: list[np.ndarray], folder: str, stem: str, s: Expo
     out = []
     for i, f in enumerate(frames_rgba):
         f = _resize(f, s.max_width)
-        if ext == ".jpg" or f[:, :, 3].min() == f[:, :, 3].max():
-            f = flatten(f, background) if f[:, :, 3].min() < f[:, :, 3].max() else f[:, :, :3]
+        has_alpha = f[:, :, 3].min() < f[:, :, 3].max()
+        if not has_alpha:
+            f = f[:, :, :3]
+        elif ext == ".jpg" or background is not None:
+            f = flatten(f, background if background is not None else (0, 0, 0))
         p = os.path.join(folder, f"{stem}_{i + 1:02d}{ext}")
         save_image(p, f, quality=int(np.clip(s.quality, 1, 100)))
         out.append(p)

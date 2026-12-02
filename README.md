@@ -66,7 +66,8 @@ python main.py                # optionally: python main.py scan.jpg  |  4 files 
    - *Confidence* is the ghost guard. Borrowed pixels must show the same static scene in the frames that
      overlap. Wherever something moved, they are not copied.
    - Small leftover slivers are inpainted, with matching grain. Anything wider is left empty rather than
-     invented.
+     invented. It is shown in the *Empty areas* colour (black by default; white, grey or transparent are
+     also available).
 6. **Preview** (tab 3) plays the real processed frames.
    - Tick *Original* to compare with the untouched exposures.
    - *Show fill map* tints borrowed pixels green, inpainted yellow and empty red.

@@ -1,4 +1,5 @@
 import math
+from pathlib import Path
 import subprocess
 
 import cv2
@@ -251,7 +252,7 @@ def test_webp_and_16bit_frames(tmp_path):
     frames = _frames(np.uint16)
     frames[0][:5, :5, 3] = 0  # some transparency
     tl = timeline(4, PlaybackSettings(duration_ms=200))
-    w = export_animation(frames, tl, tmp_path / "a.webp", ExportSettings(format="webp", lossless=True))
+    w = export_animation(frames, tl, tmp_path / "a.webp", ExportSettings(format="webp", lossless=True), background=None)
     im = Image.open(w)
     im.load()
     assert im.n_frames == 4 and im.info["duration"] == 200
@@ -373,3 +374,31 @@ def test_reconstruction_crop_keeps_more():
     loose = compute_crop(sizes, mats, (800, 600), CropSettings(mode="auto"), min_cover=2, grow=200)
     area = lambda r: (r[2] - r[0]) * (r[3] - r[1])
     assert area(loose) > area(strict) * 1.1
+
+
+def test_export_project_with_reconstruction_uses_background(tmp_path):
+    """Regression: export through the same path as the app, with reconstruction on."""
+    from fourframes.core.project import export_project
+    base = scene(seed=21)
+    size = (base.shape[1], base.shape[0])
+    Hs = [np.eye(3)] + [compose(Params(tx=0.03 * i, ty=-0.02 * i), size) for i in (1, 2, 3)]
+    s = Session()
+    s.files = {str(i + 1): warp(base, H) for i, H in enumerate(Hs)}
+    s.project.source_mode = "separate"
+    s.project.split.order = ["1", "2", "3", "4"]
+    s.project.recon.enabled = True
+    s.project.recon.min_cover = 1
+    s.project.recon.inpaint = False
+    s.project.crop.background = "white"
+    s.project.export.format = "frames"
+    s.project.export.frame_format = "png"
+    paths = export_project(s, str(tmp_path / "f"), "x")
+    imgs = [load_image(p) for p in paths]
+    assert all(im.shape[2] == 3 for im in imgs)  # flattened onto the background
+    s.project.crop.background = "transparent"
+    paths = export_project(s, str(tmp_path / "t"), "x")
+    with Image.open(paths[-1]) as im:
+        assert im.mode == "RGBA"
+    s.project.export.format = "gif"
+    s.project.crop.background = "black"
+    assert Path(export_project(s, str(tmp_path / "a.gif"))).exists()
