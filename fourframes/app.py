@@ -24,6 +24,31 @@ def _dark_palette(app):
     app.setPalette(p)
 
 
+def _install_error_handler(app):
+    """Uncaught errors are written to a log file and shown, instead of vanishing (pythonw has no console)."""
+    import traceback
+    from pathlib import Path
+    log = Path.home() / ".fourframes" / "error.log"
+    shown = {"n": 0}
+
+    def hook(etype, value, tb):
+        text = "".join(traceback.format_exception(etype, value, tb))
+        try:
+            log.parent.mkdir(exist_ok=True)
+            with log.open("a", encoding="utf-8") as f:
+                f.write(text + "\n")
+        except OSError:
+            pass
+        sys.__stderr__ and sys.__stderr__.write(text)
+        if shown["n"] < 3:  # don't flood the user if something repeats every frame
+            shown["n"] += 1
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.critical(None, "Four Frames Studio — unexpected error",
+                                 f"{etype.__name__}: {value}\n\nDetails were saved to {log}")
+
+    sys.excepthook = hook
+
+
 def main(argv=None):
     argv = list(sys.argv if argv is None else argv)
     from PySide6.QtWidgets import QApplication
@@ -31,6 +56,7 @@ def main(argv=None):
     app = QApplication(argv)
     app.setApplicationName("Four Frames Studio")
     _dark_palette(app)
+    _install_error_handler(app)
     w = MainWindow()
     w.show()
     args = [a for a in argv[1:] if not a.startswith("-")]
