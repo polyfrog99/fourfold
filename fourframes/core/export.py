@@ -43,6 +43,7 @@ class ExportSettings:
     gif_colors: int = 256
     frame_format: str = "png"    # png | tiff | jpg
     include_generated: bool = False  # frame export: also write interpolated frames (as a sequence)
+    fill_map: bool = False       # colour reconstructed areas like the preview's fill map
 
     def to_dict(self):
         return asdict(self)

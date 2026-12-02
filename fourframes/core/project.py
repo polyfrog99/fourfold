@@ -20,8 +20,8 @@ from .export import ExportSettings, export_animation, export_frames
 from .imageio import load_image, downscale
 from .importer import SplitSettings, split_grid, detect_split, quadrant_rects
 from .render import canvas_matrix, warp_rgba, exposure_gains
-from .reconstruction import ReconSettings, reconstruct, rasterize_strokes, Analysis
-from .interpolation import InterpSettings, generate as generate_inbetweens, default_rife_dir
+from .reconstruction import ReconSettings, reconstruct, rasterize_strokes, Analysis, tint_sequence
+from .interpolation import InterpSettings, generate as generate_inbetweens, default_rife_dir, generated_keys
 
 PROJECT_VERSION = 1
 BACKGROUNDS = {"black": (0, 0, 0), "white": (1, 1, 1), "grey": (0.5, 0.5, 0.5), "transparent": None}
@@ -433,6 +433,10 @@ def export_project(session: "Session", target: str, stem: str = "frame", progres
     frames = sess.render_full(progress=prog(0.0, 0.4 if interp else 0.5), cancelled=cancelled)
     images, tl = sess.sequence(frames, progress=prog(0.4, 0.7), cancelled=cancelled) if interp \
         else (frames, sess.timeline())
+    if project.export.fill_map and project.recon.enabled and sess.last_fill is not None:
+        keys = generated_keys(sess.timeline(), project.interpolation.factor, True) if interp else []
+        images = tint_sequence(images, sess.last_fill[0], keys)
+        frames = images[:4]
     bg = sess.background()
     if project.export.format == "frames":
         if interp and project.export.include_generated:

@@ -87,6 +87,12 @@ def expand_timeline(timeline, factor: int, loop: bool = True):
     return out, sorted(pairs)
 
 
+def generated_keys(timeline, factor: int, loop: bool = True):
+    """(a, b, t) of each generated image, in the order ``generate`` appends them after the real frames."""
+    entries, _ = expand_timeline(timeline, factor, loop)
+    return sorted({canonical(k) for k, _ in entries if isinstance(k, tuple)})
+
+
 def canonical(key):
     """(a, b, t) and (b, a, 1-t) are the same image; compute it once."""
     a, b, t = key
@@ -207,7 +213,7 @@ def generate(frames: list[np.ndarray], timeline, s: InterpSettings, loop=True, p
     images = list(frames)
     if not pairs:
         return images, [(k, ms) for k, ms in entries]
-    keys = sorted({canonical(k) for k, _ in entries if isinstance(k, tuple)})
+    keys = generated_keys(timeline, s.factor, loop)
     flows = {}
     index = {}
     use_rife = s.engine == "rife" and rife_dir and rife_available(rife_dir)

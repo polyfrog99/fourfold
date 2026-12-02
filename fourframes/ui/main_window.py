@@ -24,8 +24,8 @@ from ..core.imageio import IMAGE_EXTENSIONS, downscale, to_uint8
 from ..core.importer import detect_split, DEFAULT_ORDER
 from ..core.project import Project, Session, apply_preset, make_preset
 from ..core.render import canvas_matrix, warp_rgba, flatten
-from ..core.reconstruction import DONOR_MODES, INPAINT, UNRESOLVED
-from ..core.interpolation import ENGINES, SAFEGUARDS, rife_available, install_rife
+from ..core.reconstruction import DONOR_MODES, INPAINT, UNRESOLVED, fill_overlay, apply_overlay
+from ..core.interpolation import ENGINES, SAFEGUARDS, rife_available, install_rife, generated_keys
 from .widgets import ImageView, Section, SliderSpin, to_qimage, draw_dashed_rect
 from . import workers
 
@@ -317,8 +317,9 @@ class MainWindow(QMainWindow):
         tools.setContentsMargins(6, 0, 6, 6)
         self.show_fillmap = QCheckBox("Show fill map (green = borrowed, yellow = inpainted, red = empty)")
         self.show_fillmap.setToolTip("Tint reconstructed areas: green = taken from another frame, "
-                                     "yellow = inpainted, red = left empty")
-        self.show_fillmap.toggled.connect(lambda _: self._show_play_frame())
+                                     "yellow = inpainted, red = left empty. While ticked, exports "
+                                     "carry the same colours.")
+        self.show_fillmap.toggled.connect(lambda on: self._fillmap_toggled(on, self.show_fillmap))
         tools.addWidget(self.show_fillmap)
         tools.addSpacing(12)
         tools.addWidget(QLabel("Mask brush:"))
@@ -743,6 +744,10 @@ class MainWindow(QMainWindow):
         self.gif_colors = QSpinBox()
         self.gif_colors.setRange(16, 256)
         self.frame_format = combo({"png": "PNG (lossless, 16-bit)", "tiff": "TIFF (lossless, 16-bit)", "jpg": "JPEG"})
+        self.export_fillmap = QCheckBox("Colour the fill map into the export")
+        self.export_fillmap.setToolTip("Same as 'Show fill map' under the preview: green = borrowed, "
+                                       "yellow = inpainted, red = empty. Needs reconstruction.")
+        self.export_fillmap.toggled.connect(lambda on: self._fillmap_toggled(on, self.export_fillmap))
         self.loop_count = QSpinBox()
         self.loop_count.setRange(0, 100)
         self.loop_count.setSpecialValueText("Forever")
@@ -756,6 +761,7 @@ class MainWindow(QMainWindow):
             "gif_palette": sec.add(row("Palette", self.gif_palette)),
             "gif_colors": sec.add(row("Colours", self.gif_colors)),
             "frame_format": sec.add(row("Image format", self.frame_format)),
+            "fill_map": sec.add(self.export_fillmap),
             "loop_count": sec.add(row("Loops", self.loop_count)),
             "video_repeats": sec.add(row("Repeat cycle", self.video_repeats,
                                          "Videos don't loop by themselves in most players, so the cycle is repeated")),
@@ -853,6 +859,8 @@ class MainWindow(QMainWindow):
             set_combo(self.gif_palette, e.gif_palette)
             self.gif_colors.setValue(int(e.gif_colors))
             set_combo(self.frame_format, e.frame_format)
+            self.show_fillmap.setChecked(e.fill_map)
+            self.export_fillmap.setChecked(e.fill_map)
             self.loop_count.setValue(int(pb.loop_count))
             self.video_repeats.setValue(int(pb.video_repeats))
             self._sync_manual_controls()
@@ -903,7 +911,7 @@ class MainWindow(QMainWindow):
             "lossless": video or fmt == "webp",
             "quality": (fmt == "webp" and not self.lossless.isChecked()) or (fmt == "frames" and self.frame_format.currentData() == "jpg"),
             "max_width": True, "gif_dither": fmt == "gif", "gif_palette": fmt == "gif", "gif_colors": fmt == "gif",
-            "frame_format": fmt == "frames", "loop_count": fmt in ("gif", "webp"),
+            "frame_format": fmt == "frames", "fill_map": self.recon_enabled.isChecked(), "loop_count": fmt in ("gif", "webp"),
             "video_repeats": video or fmt == "mkv_ffv1",
         }
         for k, w in self.export_rows.items():
@@ -1656,12 +1664,12 @@ class MainWindow(QMainWindow):
             self.preview_view.set_image(self._raw_preview[idx])
         else:
             img = self._preview[idx] if real else self._play_images[idx]
-            if self.show_fillmap.isChecked() and self._fill_maps is not None and real:
-                img = self._tint(img, self._fill_maps[idx])
-            else:
-                bg = self.session.background()
-                if bg is not None:  # show exactly what the export will contain
-                    img = flatten(img, bg)
+            show_map = self.show_fillmap.isChecked() or bool(self.brush_mode.currentData())
+            if show_map and self._fill_maps is not None:
+                img = self._tint(img, idx)
+            bg = self.session.background()
+            if bg is not None:  # show exactly what the export will contain
+                img = flatten(img, bg)
             self.preview_view.set_image(img)
         if real:
             sid = self.session.project.source_ids()[idx]
@@ -1673,19 +1681,30 @@ class MainWindow(QMainWindow):
             self.fill_label.setText(f"Frame {idx + 1}: {st.donor * 100:.1f}% borrowed · {st.inpainted * 100:.1f}% "
                                     f"inpainted · {st.unresolved * 100:.1f}% empty")
 
-    @staticmethod
-    def _tint(img, fmap):
-        rgba = to_uint8(img).copy()
-        colours = {1: (60, 220, 90), 2: (60, 220, 90), 3: (60, 220, 90), 4: (60, 220, 90),
-                   INPAINT: (255, 210, 0), UNRESOLVED: (255, 40, 40)}
-        rgb = rgba[:, :, :3].astype(np.float32)
-        for code, col in colours.items():
-            m = fmap == code
-            if m.any():
-                rgb[m] = rgb[m] * 0.45 + np.array(col, np.float32) * 0.55
-        rgba[:, :, :3] = np.clip(rgb, 0, 255).astype(np.uint8)
-        rgba[:, :, 3] = np.where(fmap == UNRESOLVED, 255, rgba[:, :, 3])
-        return rgba
+    def _tint(self, img, idx):
+        """Fill-map colours, the same way the export applies them (generated frames blend the
+        colours of the two real frames they sit between)."""
+        if idx < 4:
+            return apply_overlay(img, fill_overlay(self._fill_maps[idx]))
+        it = self.session.project.interpolation
+        keys = generated_keys(self.session.timeline(), it.factor, True)
+        n = idx - 4
+        if n >= len(keys):
+            return img
+        a, b, t = keys[n]
+        oa, ob = fill_overlay(self._fill_maps[a]), fill_overlay(self._fill_maps[b])
+        return apply_overlay(img, tuple(x * (1 - t) + y * t for x, y in zip(oa, ob)))
+
+    def _fillmap_toggled(self, on, source):
+        for w in (self.show_fillmap, self.export_fillmap):
+            if w is not source and w.isChecked() != on:
+                w.blockSignals(True)
+                w.setChecked(on)
+                w.blockSignals(False)
+        if not self._syncing:
+            self.session.project.export.fill_map = on
+            self._undo_timer.start()
+        self._show_play_frame()
 
     # ---- mask brush
     def _current_play_frame(self) -> int:
@@ -1706,7 +1725,7 @@ class MainWindow(QMainWindow):
             if not self.session.project.recon.enabled:
                 self.statusBar().showMessage("The mask brush controls reconstruction; turn on "
                                              "'Fill missing edges' to see its effect.", 6000)
-            self.show_fillmap.setChecked(True)
+        self._show_play_frame()  # the fill map is shown while brushing
         self.preview_view.setCursor(Qt.CrossCursor if self.brush_mode.currentData() else Qt.ArrowCursor)
 
     def _to_ref(self, pt: QPointF):

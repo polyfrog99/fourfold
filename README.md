@@ -72,7 +72,10 @@ python main.py                # optionally: python main.py scan.jpg  |  4 files 
      also available, also selectable as *Unfilled areas* in the Reconstruction section).
 6. **Preview** (tab 3) plays the real processed frames.
    - Tick *Original* to compare with the untouched exposures.
-   - *Show fill map* tints borrowed pixels green, inpainted yellow and empty red.
+   - *Show fill map* tints borrowed pixels green, inpainted yellow and empty red. While it's ticked, exports
+     carry the same colours, which can be a nice look in its own right. The same switch is in the Export
+     section as *Colour the fill map into the export*. Generated in-between frames blend the colours of
+     the two real frames they sit between.
    - The *mask brush* paints, per frame, where filling is blocked (protect a moving subject) or forced (allow
      an area the ghost guard rejected).
 7. **Interpolation** (optional): turn on *Generate in-between frames* and choose 2×, 3× or 4×.
@@ -198,6 +201,7 @@ The tests cover the following:
 - Reconstruction: exact background fill, no ghosting of a moving subject, masks, and wider crops.
 - Interpolation: timeline expansion, static scenes, motion landing between frames, and the large-motion
   fallback.
+- Fill-map colours in exports, including interpolated frames.
 - Exact animation timing in MP4/GIF/WebP.
 - Project save/load.
 

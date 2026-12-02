@@ -448,3 +448,55 @@ def coverage_mask(frame_masks: list[np.ndarray], min_cover: int, grow_px: float)
             d = cv2.distanceTransform((m == 0).astype(np.uint8), cv2.DIST_L2, 3)
             ok &= d <= grow_px
     return ok
+
+
+# ----------------------------------------------------------------------------- fill-map colours
+
+FILL_COLOURS = {1: (60, 220, 90), 2: (60, 220, 90), 3: (60, 220, 90), 4: (60, 220, 90),
+                INPAINT: (255, 210, 0), UNRESOLVED: (255, 40, 40)}
+TINT_STRENGTH = 0.55
+
+
+def fill_overlay(fmap: np.ndarray):
+    """Colour layer for a fill map: (colour * weight in 0..1, weight, opaque). Linear, so overlays of
+    two frames can be blended for a generated in-between frame."""
+    h, w = fmap.shape
+    col = np.zeros((h, w, 3), np.float32)
+    weight = np.zeros((h, w), np.float32)
+    for code, c in FILL_COLOURS.items():
+        m = fmap == code
+        if m.any():
+            col[m] = np.array(c, np.float32) / 255
+            weight[m] = 1
+    return col, weight, (fmap == UNRESOLVED).astype(np.float32)
+
+
+def apply_overlay(img: np.ndarray, overlay) -> np.ndarray:
+    """Tint an image (any bit depth, RGB or RGBA) with a fill-map overlay."""
+    col, weight, opaque = overlay
+    if col.shape[:2] != img.shape[:2]:
+        size = (img.shape[1], img.shape[0])
+        col = cv2.resize(col, size, interpolation=cv2.INTER_NEAREST)
+        weight = cv2.resize(weight, size, interpolation=cv2.INTER_NEAREST)
+        opaque = cv2.resize(opaque, size, interpolation=cv2.INTER_NEAREST)
+    mv = max_value(img)
+    out = img.copy()
+    k = (TINT_STRENGTH * weight)[..., None]
+    rgb = img[:, :, :3].astype(np.float32) * (1 - k) + col * (TINT_STRENGTH * mv)
+    out[:, :, :3] = np.clip(rgb + (0.5 if img.dtype != np.float32 else 0), 0, mv).astype(img.dtype)
+    if img.shape[2] == 4:
+        out[:, :, 3] = np.where(opaque > 0.5, mv, img[:, :, 3]).astype(img.dtype)
+    return out
+
+
+def tint_sequence(images, maps, gen_keys=()):
+    """Fill-map colours on a sequence: the first len(maps) images are the real frames; image
+    len(maps)+n is the generated frame gen_keys[n] = (a, b, t), whose colours are blended from a and b."""
+    overlays = [fill_overlay(m) for m in maps]
+    out = [apply_overlay(im, overlays[i]) for i, im in enumerate(images[:len(maps)])]
+    for n, im in enumerate(images[len(maps):]):
+        a, b, t = gen_keys[n]
+        oa, ob = overlays[a], overlays[b]
+        ov = tuple(x * (1 - t) + y * t for x, y in zip(oa, ob))
+        out.append(apply_overlay(im, ov))
+    return out

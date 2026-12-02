@@ -474,3 +474,34 @@ def test_export_project_with_interpolation(tmp_path):
     s.project.export.format = "mp4_h264"
     if format_available("mp4_h264"):
         assert Path(export_project(s, str(tmp_path / "a.mp4"))).stat().st_size > 0
+
+
+def test_export_with_fill_map_colours(tmp_path):
+    from fourframes.core.project import export_project
+    from fourframes.core.reconstruction import fill_overlay, apply_overlay, tint_sequence
+    fmap = np.zeros((10, 10), np.uint8)
+    fmap[:, :3] = 1
+    img16 = np.full((10, 10, 4), 30000, np.uint16)
+    out = apply_overlay(img16, fill_overlay(fmap))
+    assert out.dtype == np.uint16 and out[0, 0, 1] > out[0, 0, 0] and (out[:, 5:] == img16[:, 5:]).all()
+    # generated frame halfway between a tinted and an untinted frame gets half the tint
+    seq = tint_sequence([img16] * 3, [fmap, np.zeros_like(fmap)], [(0, 1, 0.5)])
+    assert img16[0, 0, 1] < seq[2][0, 0, 1] < seq[0][0, 0, 1]
+
+    base = scene(seed=23)
+    size = (base.shape[1], base.shape[0])
+    s = Session()
+    s.files = {str(i + 1): warp(base, compose(Params(tx=0.03 * i, ty=-0.02 * i), size)) for i in range(4)}
+    s.project.source_mode = "separate"
+    s.project.split.order = ["1", "2", "3", "4"]
+    s.project.recon.enabled = True
+    s.project.recon.min_cover = 1
+    s.project.interpolation.enabled = True
+    s.project.export.format = "frames"
+    s.project.export.include_generated = True
+    plain = [load_image(p) for p in export_project(s, str(tmp_path / "p"), "x")]
+    s.project.export.fill_map = True
+    tinted = [load_image(p) for p in export_project(s, str(tmp_path / "t"), "x")]
+    assert len(plain) == len(tinted) > 4
+    diff = [np.abs(a.astype(int) - b.astype(int)).mean() for a, b in zip(plain, tinted)]
+    assert max(diff[1:]) > 1 and diff[0] < max(diff)  # frame 1 is the reference: the least filled
