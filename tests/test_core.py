@@ -228,10 +228,12 @@ def test_mp4_and_gif_timing(tmp_path):
     frames = _frames(size=(121, 91))  # odd sizes must still encode
     tl = timeline(4, PlaybackSettings(duration_ms=150, mode="pingpong"))
     p = export_animation(frames, tl, tmp_path / "a.mp4", ExportSettings(format="mp4_h264"), video_repeats=2)
-    probe = subprocess.run([ffmpeg_path().replace("ffmpeg", "ffprobe"), "-v", "error", "-count_frames",
+    import shutil
+    ffprobe = shutil.which("ffprobe")  # imageio-ffmpeg ships no ffprobe; skip the frame count then
+    probe = subprocess.run([ffprobe, "-v", "error", "-count_frames",
                             "-show_entries", "stream=nb_read_frames,width,height", "-of", "csv=p=0", p],
-                           capture_output=True, text=True)
-    if probe.returncode == 0 and probe.stdout.strip():
+                           capture_output=True, text=True) if ffprobe else None
+    if probe is not None and probe.returncode == 0 and probe.stdout.strip():
         w, h, n = probe.stdout.strip().split(",")
         assert (int(w), int(h)) == (120, 90)
         assert int(n) == 2 * 6 * 3  # 2 repeats x 6 pingpong frames x 3 frames at 20 fps

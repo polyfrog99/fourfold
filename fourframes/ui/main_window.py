@@ -31,7 +31,9 @@ from ..core.interpolation import ENGINES, SAFEGUARDS, rife_available, install_ri
 from .widgets import ImageView, Section, SliderSpin, to_qimage, draw_dashed_rect
 from . import workers
 
-APP_NAME = "Four Frames Studio"
+from .. import __version__
+
+APP_NAME = "Fourfold"
 PROJECT_FILTER = "Four Frames project (*.ffproj)"
 IMAGE_FILTER = "Images (" + " ".join("*" + e for e in IMAGE_EXTENSIONS) + ");;All files (*)"
 FRAME_COLOURS = [QColor(255, 99, 71), QColor(80, 200, 120), QColor(90, 160, 255), QColor(255, 200, 60)]
@@ -92,7 +94,7 @@ class MainWindow(QMainWindow):
         self._raw_preview = []
         self._play_pos = 0
         self._drag = None
-        self.settings_store = QSettings("FourFramesStudio", "FourFramesStudio")
+        self.settings_store = QSettings("Fourfold", "Fourfold")
 
         self._play_timer = QTimer(self)
         self._play_timer.timeout.connect(self._advance)
@@ -163,8 +165,9 @@ class MainWindow(QMainWindow):
         m = self.menuBar().addMenu("&Help")
         m.addAction(act("Keyboard shortcuts", self.show_shortcuts))
         m.addAction(act("About", lambda: QMessageBox.about(
-            self, APP_NAME, f"<b>{APP_NAME}</b><br>Registration and animation for four-lens "
-                            "ActionSampler photographs.<br>All processing happens on this computer.")))
+            self, APP_NAME, f"<b>{APP_NAME}</b> {__version__}<br>Registration and animation for four-lens "
+                            "ActionSampler photographs.<br>All processing happens on this computer.<br><br>"
+                            "<a href='https://github.com/polyfrog99/fourfold/blob/main/docs/GUIDE.md'>User guide</a> · <a href='https://github.com/polyfrog99/fourfold'>Source on GitHub</a> (MIT licence)")))
 
     def _build_ui(self):
         # ---------------- left: frames
@@ -2212,7 +2215,7 @@ class MainWindow(QMainWindow):
         lay.addWidget(QLabel("The frames are rendered once, then written in each format you tick. "
                              "Each format uses its settings from the Export section."))
         checks = {}
-        chosen = QSettings().value("export_many", ["mp4_h264", "gif"]) or []
+        chosen = self.settings_store.value("export_many", ["mp4_h264", "gif"]) or []
         chosen = {chosen} if isinstance(chosen, str) else set(chosen)
         for k, (label, _) in FORMATS.items():
             ok, why = format_available(k)
@@ -2224,7 +2227,7 @@ class MainWindow(QMainWindow):
             cb.setChecked(ok and k in chosen)
             checks[k] = cb
             lay.addWidget(cb)
-        folder = QLineEdit(str(QSettings().value("export_many_dir", str(base.parent))))
+        folder = QLineEdit(str(self.settings_store.value("export_many_dir", str(base.parent))))
         browse = QPushButton("Browse…")
         browse.clicked.connect(lambda: folder.setText(
             QFileDialog.getExistingDirectory(dlg, "Output folder", folder.text()) or folder.text()))
@@ -2246,8 +2249,8 @@ class MainWindow(QMainWindow):
         formats = [k for k, cb in checks.items() if cb.isChecked()]
         if not formats:
             return
-        QSettings().setValue("export_many", formats)
-        QSettings().setValue("export_many_dir", folder.text())
+        self.settings_store.setValue("export_many", formats)
+        self.settings_store.setValue("export_many_dir", folder.text())
         if self._needs_jxl(formats):
             return
         out_dir = Path(folder.text())

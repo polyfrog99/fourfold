@@ -1,4 +1,4 @@
-"""Run Four Frames Studio: python main.py [scan.jpg | 4 frame files | project.ffproj]"""
+"""Run Fourfold: python main.py [scan.jpg | 4 frame files | project.ffproj]"""
 import sys
 
 from fourframes.app import main

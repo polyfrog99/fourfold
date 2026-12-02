@@ -1,47 +1,78 @@
-# Four Frames Studio
+<p align="center"><img src="assets/logo.png" width="128" alt="Fourfold logo"></p>
 
-A desktop app for turning four-lens ActionSampler photographs into stable, high-quality animations.
-It's a much more capable successor to [4frames](https://github.com/strathausen/4frames). It finds the split
-lines in a 2×2 scan, aligns the exposures on the static background, keeps as much of the photograph as you
-choose, and exports high-quality MP4, GIF, WebP or lossless files. Everything runs locally and nothing is
-uploaded.
+<h1 align="center">Fourfold</h1>
 
-**Status: phases 1 to 4 are done.**
-- **Phase 1:** import and splitting, configurable and manual alignment, cropping, preview, MP4/GIF/WebP/
-  lossless export, and projects with undo.
-- **Phase 2:** missing edges are reconstructed from the neighbouring frames, with ghost protection,
-  inpainting, a fill map and paintable override masks.
-- **Phase 3:** optional in-between frames (2×/3×/4×) by optical flow or RIFE, with a safeguard for motion
-  too large to interpolate, and more robust affine/homography alignment.
-- **Phase 4:** animated JPEG XL, 16-bit JPEG XL frames, and *Export several formats* (render once, write
-  many).
+<p align="center">Turn four-lens ActionSampler photographs into stable, high-quality animations.</p>
 
-See "Roadmap" for what comes next.
+Fourfold finds the split lines in a 2×2 scan and aligns the four exposures on the static background. It
+rebuilds missing edges from the neighbouring frames, so you keep more of the photograph, and can add smooth
+in-between frames. It exports MP4, GIF, WebP, JPEG XL or lossless masters. Everything runs locally and
+nothing is uploaded.
 
-## Install (Windows 10/11)
+It was inspired by [4frames](https://github.com/strathausen/4frames) and is a fresh, much more capable
+desktop app built around the same idea.
+
+**[Download the Windows installer](../../releases/latest)** · **[User guide](docs/GUIDE.md)**
+
+## Features
+
+- **Import**: a 2×2 scan with automatic split and gutter detection, or four separate frames. 8/16-bit JPEG,
+  TIFF, PNG and JPEG XL.
+- **Alignment**: translation, Euclidean, similarity, affine or homography. Robust to moving subjects, with
+  sub-pixel refinement, an average or chosen reference, limits, a *Strength* control, an anchor region and
+  manual adjustment.
+- **Crop & canvas**: automatic largest stable crop, manual, fixed size or keep everything, with an aspect
+  ratio and background colour.
+- **Reconstruction**: missing edges are filled from the other frames, with a ghost guard, inpainting of
+  small gaps, a fill map and a mask brush.
+- **Interpolation**: 2×/3×/4× in-between frames by optical flow or RIFE, with a safeguard for motion too
+  large to follow.
+- **Export**: MP4 H.264/H.265, GIF, animated WebP, animated JPEG XL, FFV1 lossless, and 16-bit frames.
+  Several formats can be written in one go.
+- **Workflow**: projects, presets, undo/redo and drag & drop.
+
+## Install
+
+### Windows installer (recommended)
+Download `Fourfold-Setup-<version>.exe` from the [latest release](../../releases/latest) and run it.
+No Python is needed, and it installs for your user account without admin rights. It adds a Start-menu
+entry, an optional desktop icon, and can open `.ffproj` project files.
+
+Windows may show a SmartScreen warning because the installer isn't code-signed. Choose *More info ▸ Run
+anyway*.
+
+### From source (Windows 10/11)
 
 1. Install **Python 3.10 or newer** from <https://www.python.org/downloads/> and tick *Add python.exe to PATH*.
-   Python 3.12 or 3.13 is recommended.
-2. Double-click **`install.bat`**. It creates a private environment in `.venv` and installs the dependencies
-   (about 400 MB, mostly Qt). You only need to do this once.
+   Python 3.12 is recommended.
+2. Double-click **`install.bat`**. It creates a private environment in `.venv` and installs the dependencies.
+   You only need to do this once.
 3. Double-click **`run.bat`** to start the app.
 
-After installation the app works offline.
+FFmpeg is included through the `imageio-ffmpeg` package. If H.265 shows as *unavailable* in the export
+list, install the full FFmpeg (`winget install Gyan.FFmpeg`) and restart the app. A system FFmpeg is
+always preferred when one exists.
 
-FFmpeg is included through the `imageio-ffmpeg` package. If H.265 shows as *unavailable* in the export list,
-install the full FFmpeg (`winget install Gyan.FFmpeg`) and restart the app. A system FFmpeg is always
-preferred when one exists.
-
-Manual install / other platforms:
+Other platforms:
 
 ```bash
 python -m venv .venv
-.venv\Scripts\activate        # macOS/Linux: source .venv/bin/activate
+source .venv/bin/activate     # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 python main.py                # optionally: python main.py scan.jpg  |  4 files  |  project.ffproj
 ```
 
+### Building the installer yourself
+Run `build_installer.bat`. It needs `install.bat` to have been run first, and
+[Inno Setup 6](https://jrsoftware.org/isdl.php). It builds the app with PyInstaller, runs a headless
+self-test of the frozen app, and writes `dist\Fourfold-Setup-<version>.exe`.
+
+GitHub Actions does the same on every push. Pushing a tag such as `v1.0.0` publishes a release with the
+installer attached. The tag must match `__version__` in `fourframes/__init__.py`.
+
 ## Using it
+
+The [user guide](docs/GUIDE.md) explains every setting, with recipes and troubleshooting. In short:
 
 1. **Open** a scan containing all four exposures (*File ▸ Open scan*, Ctrl+O). You can also open four
    separately scanned frames (Ctrl+Shift+O), or drag files onto the window.
@@ -233,4 +264,11 @@ The tests cover the following:
 
 ## Roadmap
 
-- **Phase 5:** batch processing and a Windows installer.
+- Batch processing: a folder of scans with one preset.
+- Code signing for the installer.
+
+## Licence
+
+Fourfold is released under the [MIT licence](LICENSE). The Windows installer bundles third-party
+components under their own licences (Qt/PySide6 LGPLv3, FFmpeg GPL, OpenCV Apache-2.0 and others); see
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
