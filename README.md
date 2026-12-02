@@ -6,10 +6,13 @@ lines in a 2×2 scan, aligns the exposures on the static background, keeps as mu
 choose, and exports high-quality MP4, GIF, WebP or lossless files. Everything runs locally and nothing is
 uploaded.
 
-**Status: phase 1 (core).** The features covered are import and splitting, configurable alignment, manual
-alignment, cropping and canvas, preview, MP4/GIF export, and project save/undo. Lossless video, WebP and
-frame export also work already. Phases 2 to 5 will add missing-area reconstruction, interpolation and the
-rest of the spec (see "Roadmap").
+**Status: phases 1 and 2 are done.**
+- **Phase 1:** import and splitting, configurable and manual alignment, cropping, preview, MP4/GIF/WebP/
+  lossless export, and projects with undo.
+- **Phase 2:** missing edges are reconstructed from the neighbouring frames, with ghost protection,
+  inpainting, a fill map and paintable override masks.
+
+See "Roadmap" for what comes next.
 
 ## Install (Windows 10/11)
 
@@ -49,15 +52,27 @@ python main.py                # optionally: python main.py scan.jpg  |  4 files 
      `[` `]`.
    - If a large moving subject confuses the alignment, use *Advanced alignment ▸ Draw anchor region*. Drag
      a box around something that must stay still, such as a building.
+   - *Reference ▸ Average of all frames* keeps every frame's correction as small as possible, which usually
+     gives the largest stable crop.
 4. **Crop & canvas**: pick how much of the photo to keep.
    - *Automatic minimum crop* gives the largest rectangle that every frame fully covers (stable edges).
    - *Extra crop* can be negative to keep more, which leaves empty corners.
    - *Manual crop*, *Fixed output size* and *Keep everything* (transparent edges) give full control.
    - Lowering alignment *Strength* reduces the correction itself, so you keep more of the frame at the cost
      of some wobble.
-5. **Preview** (tab 3) plays the real processed frames. Tick *Original* to compare with the untouched
-   exposures.
-6. **Export** (Ctrl+E) always renders from the full-resolution originals.
+5. **Reconstruction**: turn on *Fill missing edges from the other frames*.
+   - *Keep area seen by* sets how much picture the automatic crop keeps. "At least 2 frames" is a good
+     balance. Any frame that lacks pixels there gets them from a neighbour.
+   - *Confidence* is the ghost guard. Borrowed pixels must show the same static scene in the frames that
+     overlap. Wherever something moved, they are not copied.
+   - Small leftover slivers are inpainted, with matching grain. Anything wider is left empty rather than
+     invented.
+6. **Preview** (tab 3) plays the real processed frames.
+   - Tick *Original* to compare with the untouched exposures.
+   - *Show fill map* tints borrowed pixels green, inpainted yellow and empty red.
+   - The *mask brush* paints, per frame, where filling is blocked (protect a moving subject) or forced (allow
+     an area the ghost guard rejected).
+7. **Export** (Ctrl+E) always renders from the full-resolution originals.
 
 Projects (`.ffproj`, JSON) store every setting, manual tweak and the alignment result, so reopening is
 instant. Source images are never modified. Presets (*Edit ▸ Save settings as preset*) store processing
@@ -86,12 +101,28 @@ fourframes/
     alignment.py   # ORB features → spatial RANSAC → ECC refinement, limits/strength, manual transform
     canvas.py      # crop modes, largest fully-covered rectangle, coverage
     render.py      # full-res warping to RGBA canvas, exposure matching
+    reconstruction.py  # donor filling, static-scene confidence, gain maps, seams, inpainting
     animation.py   # playback sequences and timing
     export.py      # FFmpeg/Pillow encoders
     project.py     # JSON project model + processing session
   ui/              # PySide6 interface (main_window.py, widgets.py, workers.py)
 tests/             # pytest suite for the processing core
 ```
+
+**Reconstruction.** After alignment all frames share one canvas, so every other frame is a potential donor
+for a frame's missing edge.
+1. A low-resolution analysis builds, for each frame, a confidence map of "this pixel shows the static
+   scene". It compares local structure and exposure-normalised colour against the median of every frame
+   covering that pixel. It is extended a little around anything that moved, and carried outward to areas
+   only one frame sees.
+2. A smooth gain map, measured where the frames overlap, matches the donor's brightness, colour and
+   vignetting to the target, so seams don't show.
+3. Donors are chosen per pixel: best match, nearest in time, previous, next or a fixed frame. They only
+   count above the confidence threshold and within the maximum fill distance. Painted masks override this.
+4. Donor pixels are composited at full resolution with a feathered seam.
+5. OpenCV inpainting (Telea or Navier-Stokes) fills slivers up to the maximum inpaint width. Matched
+   luminance grain is added back.
+6. Everything else stays transparent, or gets the "Empty areas" colour in formats without transparency.
 
 **Alignment.**
 - The frames are analysed at a reduced size (*Analysis size*). The resulting transforms are then applied to
@@ -115,8 +146,16 @@ tests/             # pytest suite for the processing core
   else.
 - *Homography* and *Affine* can overfit when matches are concentrated in one area. *Similarity* is the
   robust default.
-- Missing edges are currently cropped or left empty. Reconstruction from neighbouring frames comes in
-  phase 2.
+- **Reconstruction works best on static backgrounds.** Areas that only one frame sees can't be
+  cross-checked, so their confidence is borrowed from the nearest place that can be checked. If a moving
+  subject reaches the frame edge there, check the fill map and paint a block mask.
+- **Parallax limits reconstruction too.** Near objects sit in slightly different places in each frame, so
+  borrowed foreground pixels may not line up perfectly. The ghost guard usually rejects them, and they are
+  inpainted or left empty instead.
+- **Inpainting is only for slivers.** It smooths texture, so it is limited to narrow gaps. It is never used
+  to invent large areas.
+- **Memory.** Reconstruction at full resolution of a 43 MP 16-bit scan peaks at about 2.7 GB of RAM and
+  takes around 10 s.
 - Processing runs on the CPU (OpenCV is multi-threaded). An 8000×5400 16-bit scan aligns in about 5 s and
   renders in about 2 s. GPU acceleration is planned only where it clearly helps (RIFE interpolation).
 - JPEG XL import needs the optional `pillow-jxl-plugin` package.
@@ -135,6 +174,7 @@ The tests cover the following:
 - Limits and strength.
 - Sequential chaining.
 - Crop coverage.
+- Reconstruction: exact background fill, no ghosting of a moving subject, masks, and wider crops.
 - Exact animation timing in MP4/GIF/WebP.
 - Project save/load.
 
@@ -152,7 +192,6 @@ The tests cover the following:
 
 ## Roadmap
 
-- **Phase 2:** reconstruct missing edges from neighbouring frames, with confidence masks and inpainting.
 - **Phase 3:** optical-flow and RIFE interpolation, and better perspective handling.
 - **Phase 4:** animated JPEG XL.
 - **Phase 5:** batch processing and a Windows installer.

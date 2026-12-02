@@ -24,6 +24,7 @@ from ..core.imageio import IMAGE_EXTENSIONS, downscale, to_uint8
 from ..core.importer import detect_split, DEFAULT_ORDER
 from ..core.project import Project, Session, apply_preset, make_preset
 from ..core.render import canvas_matrix, warp_rgba
+from ..core.reconstruction import DONOR_MODES, INPAINT, UNRESOLVED
 from .widgets import ImageView, Section, SliderSpin, to_qimage, draw_dashed_rect
 from . import workers
 
@@ -306,6 +307,43 @@ class MainWindow(QMainWindow):
         self.show_original.toggled.connect(lambda _: self._show_play_frame())
         ctrl.addWidget(self.show_original)
         pv_lay.addLayout(ctrl)
+        tools = QHBoxLayout()
+        tools.setContentsMargins(6, 0, 6, 6)
+        self.show_fillmap = QCheckBox("Show fill map")
+        self.show_fillmap.setToolTip("Tint reconstructed areas: green = taken from another frame, "
+                                     "yellow = inpainted, red = left empty")
+        self.show_fillmap.toggled.connect(lambda _: self._show_play_frame())
+        tools.addWidget(self.show_fillmap)
+        tools.addSpacing(12)
+        tools.addWidget(QLabel("Mask brush:"))
+        self.brush_mode = combo({0: "Off", 1: "Block filling (protect)", 2: "Allow filling", 3: "Erase"},
+                                "Paint on the current frame to override where pixels may be filled in "
+                                "from other frames. Pauses playback.")
+        self.brush_mode.currentIndexChanged.connect(self._brush_mode_changed)
+        tools.addWidget(self.brush_mode)
+        self.brush_size = QSpinBox()
+        self.brush_size.setRange(4, 300)
+        self.brush_size.setValue(40)
+        self.brush_size.setSuffix(" px")
+        tools.addWidget(self.brush_size)
+        b = QPushButton("Clear this frame's mask")
+        b.clicked.connect(self._clear_strokes)
+        tools.addWidget(b)
+        tools.addStretch(1)
+        self.fill_label = QLabel()
+        self.fill_label.setStyleSheet("color:#bbb;")
+        tools.addWidget(self.fill_label)
+        pv_lay.addLayout(tools)
+        self.preview_view.overlay = self._preview_overlay
+        self.preview_view.pressed.connect(self._brush_press)
+        self.preview_view.dragged.connect(self._brush_drag)
+        self.preview_view.released.connect(self._brush_release)
+        self.preview_view.hovered.connect(self._brush_hover)
+        self._brush_stroke = None
+        self._brush_hover_pt = None
+        self._fill_maps = None
+        self._fill_stats = None
+        self._fill_job = None
         self.tabs.addTab(pv_tab, "3 · Preview")
 
         # ---------------- right: settings
@@ -317,6 +355,7 @@ class MainWindow(QMainWindow):
         self._build_align_section(sp)
         self._build_manual_section(sp)
         self._build_crop_section(sp)
+        self._build_recon_section(sp)
         self._build_playback_section(sp)
         self._build_export_section(sp)
         sp.addStretch(1)
@@ -367,7 +406,9 @@ class MainWindow(QMainWindow):
         self.method = combo(METHOD_LABELS, "Which kinds of difference between frames to correct")
         self.method.currentIndexChanged.connect(lambda _: self._align_changed(True))
         sec.add(row("Method", self.method))
-        self.reference = combo({i: f"Frame {i + 1}" for i in range(4)}, "Frame that stays still; the others are aligned to it")
+        self.reference = combo({**{i: f"Frame {i + 1}" for i in range(4)}, -1: "Average of all frames"},
+                               "Frame that stays still; the others are aligned to it. 'Average' keeps every "
+                               "frame's correction as small as possible, which usually means less cropping.")
         self.reference.currentIndexChanged.connect(lambda _: self._align_changed(True))
         sec.add(row("Reference", self.reference))
         self.strategy = combo({"reference": "Each frame to the reference", "sequential": "Chain neighbouring frames"},
@@ -528,6 +569,63 @@ class MainWindow(QMainWindow):
         self.crop_info.setStyleSheet("color:#bbb;")
         sec.add(self.crop_info)
 
+    def _build_recon_section(self, parent):
+        sec = Section("Reconstruction (fill missing edges)")
+        parent.addWidget(sec)
+        self.recon_enabled = QCheckBox("Fill missing edges from the other frames")
+        self.recon_enabled.setToolTip("Where alignment leaves a frame short of picture, borrow the matching "
+                                      "pixels from the neighbouring exposures (static scene only).")
+        self.recon_enabled.toggled.connect(lambda _: self._recon_changed())
+        sec.add(self.recon_enabled)
+        self.min_cover = combo({4: "All 4 frames (no filling needed)", 3: "At least 3 frames",
+                                2: "At least 2 frames (recommended)", 1: "Any frame (most image)"},
+                               "Automatic crop keeps every pixel that this many frames can see. "
+                               "Lower = more picture, more reconstruction.")
+        self.min_cover.currentIndexChanged.connect(lambda _: self._recon_changed())
+        self.recon_rows = [sec.add(row("Keep area seen by", self.min_cover))]
+        self.donor_mode = combo(DONOR_MODES, "Which frame missing pixels are borrowed from")
+        self.donor_mode.currentIndexChanged.connect(lambda _: self._recon_changed())
+        self.recon_rows.append(sec.add(row("Take pixels from", self.donor_mode)))
+        self.donor_frame = combo({i: f"Frame {i + 1}" for i in range(4)})
+        self.donor_frame.currentIndexChanged.connect(lambda _: self._recon_changed())
+        self.donor_frame_row = sec.add(row("Donor frame", self.donor_frame))
+        self.recon_conf = SliderSpin("Confidence", 0, 100, 1, 0, " %",
+                                     "How sure the app must be that borrowed pixels show the static scene. "
+                                     "Higher = safer against ghosting, but fills less.")
+        self.recon_conf.valueChanged.connect(lambda _: self._recon_changed())
+        self.recon_rows.append(sec.add(self.recon_conf))
+        self.recon_dist = SliderSpin("Max fill distance", 0, 40, 0.5, 1, " %",
+                                     "How far beyond a frame's own edge pixels may be borrowed (% of the long side)")
+        self.recon_dist.valueChanged.connect(lambda _: self._recon_changed())
+        self.recon_rows.append(sec.add(self.recon_dist))
+        adv = Section("Advanced reconstruction", expanded=False)
+        adv.button.setStyleSheet("QToolButton { border: none; padding: 4px 2px; color: #ccc; }")
+        self.recon_rows.append(sec.add(adv))
+        self.recon_blend = SliderSpin("Seam blending", 0, 5, 0.1, 1, " %", "Width of the soft transition at the seam")
+        self.recon_blend.valueChanged.connect(lambda _: self._recon_changed())
+        adv.add(self.recon_blend)
+        self.recon_tone = QCheckBox("Match brightness/colour of borrowed pixels")
+        self.recon_tone.toggled.connect(lambda _: self._recon_changed())
+        adv.add(self.recon_tone)
+        self.recon_inpaint = QCheckBox("Inpaint small remaining gaps")
+        self.recon_inpaint.toggled.connect(lambda _: self._recon_changed())
+        adv.add(self.recon_inpaint)
+        self.inpaint_method = combo({"telea": "Telea (fast marching)", "ns": "Navier–Stokes"})
+        self.inpaint_method.currentIndexChanged.connect(lambda _: self._recon_changed())
+        adv.add(row("Inpainting", self.inpaint_method))
+        self.inpaint_size = SliderSpin("Max inpaint width", 0, 5, 0.1, 1, " %",
+                                       "Gaps wider than this are left empty rather than invented")
+        self.inpaint_size.valueChanged.connect(lambda _: self._recon_changed())
+        adv.add(self.inpaint_size)
+        self.recon_grain = QCheckBox("Add matching grain to inpainted areas")
+        self.recon_grain.toggled.connect(lambda _: self._recon_changed())
+        adv.add(self.recon_grain)
+        note = QLabel("Check the result in Preview with <i>Show fill map</i>. Paint with the mask brush "
+                      "to stop filling where something moved.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#999;")
+        self.recon_rows.append(sec.add(note))
+
     def _build_playback_section(self, parent):
         sec = Section("Playback")
         parent.addWidget(sec)
@@ -658,6 +756,19 @@ class MainWindow(QMainWindow):
             self.offset_y.setValue(c.offset_y)
             set_combo(self.background, c.background)
             set_combo(self.interp, p.interp)
+            r = p.recon
+            self.recon_enabled.setChecked(r.enabled)
+            set_combo(self.min_cover, int(r.min_cover))
+            set_combo(self.donor_mode, r.donor)
+            set_combo(self.donor_frame, int(r.donor_frame))
+            self.recon_conf.setValue(r.confidence * 100)
+            self.recon_dist.setValue(r.max_distance * 100)
+            self.recon_blend.setValue(r.blend * 100)
+            self.recon_tone.setChecked(r.match_tone)
+            self.recon_inpaint.setChecked(r.inpaint)
+            set_combo(self.inpaint_method, r.inpaint_method)
+            self.inpaint_size.setValue(r.inpaint_size * 100)
+            self.recon_grain.setChecked(r.add_grain)
             pb = p.playback
             self.duration.setValue(int(pb.duration_ms))
             set_combo(self.play_mode, pb.mode)
@@ -694,8 +805,8 @@ class MainWindow(QMainWindow):
         self.m_rot.setValue(adj.rotation)
         self.m_scale.setValue(adj.scale * 100)
         self._syncing = old
-        ref = self.session.ref_index() + 1
-        self.manual_label.setText(f"Frame {self.selected + 1}" + (" (reference)" if self.selected + 1 == ref else "")
+        fixed = self.session.fixed_ref()
+        self.manual_label.setText(f"Frame {self.selected + 1}" + (" (reference)" if fixed == self.selected else "")
                                   + " — select a frame on the left or in the Align view.")
 
     def _update_visibility(self):
@@ -708,6 +819,10 @@ class MainWindow(QMainWindow):
         self.extra_y.setVisible(auto_like and not self.lock_extra.isChecked())
         self.aspect.parentWidget().setVisible(mode != "fixed" and mode != "full")
         self.max_persp.setVisible(self.method.currentData() == "homography")
+        on = self.recon_enabled.isChecked()
+        for w in self.recon_rows:
+            w.setVisible(on)
+        self.donor_frame_row.setVisible(on and self.donor_mode.currentData() == "frame")
         fmt = self.fmt.currentData()
         video = fmt in ("mp4_h264", "mp4_h265")
         show = {
@@ -771,6 +886,7 @@ class MainWindow(QMainWindow):
         a = self.session.project.align
         a.enabled = self.align_enabled.isChecked()
         a.method = self.method.currentData()
+        ref_changed = a.reference != self.reference.currentData()
         a.reference = self.reference.currentData()
         a.strategy = self.strategy.currentData()
         a.strength = self.strength.value() / 100
@@ -785,6 +901,8 @@ class MainWindow(QMainWindow):
         a.work_size = self.work_size.value()
         self._update_visibility()
         self._sync_manual_controls()
+        if ref_changed:
+            self._refresh_thumbs()
         self._changed("align_est" if needs_estimate else "align")
 
     def _manual_changed(self, *_):
@@ -822,6 +940,27 @@ class MainWindow(QMainWindow):
         c.background = self.background.currentData()
         self._update_visibility()
         self._changed("crop")
+
+    def _recon_changed(self):
+        if self._syncing:
+            return
+        r = self.session.project.recon
+        r.enabled = self.recon_enabled.isChecked()
+        r.min_cover = int(self.min_cover.currentData())
+        r.donor = self.donor_mode.currentData()
+        r.donor_frame = int(self.donor_frame.currentData())
+        r.confidence = self.recon_conf.value() / 100
+        r.max_distance = self.recon_dist.value() / 100
+        r.blend = self.recon_blend.value() / 100
+        r.match_tone = self.recon_tone.isChecked()
+        r.inpaint = self.recon_inpaint.isChecked()
+        r.inpaint_method = self.inpaint_method.currentData()
+        r.inpaint_size = self.inpaint_size.value() / 100
+        r.add_grain = self.recon_grain.isChecked()
+        self._update_visibility()
+        if r.enabled and self.tabs.currentIndex() != 2:
+            self.show_fillmap.setChecked(True)
+        self._changed("recon")
 
     def _manual_from_auto(self):
         if not self.session.has_sources:
@@ -882,7 +1021,7 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(str(exc))
                 frames = []
             ids = self.session.project.source_ids()
-            ref = self.session.ref_index()
+            ref = self.session.fixed_ref()
             for i, f in enumerate(frames):
                 small, _ = downscale(f, 220)
                 item = QListWidgetItem(QIcon(QPixmap.fromImage(to_qimage(small))),
@@ -994,7 +1133,7 @@ class MainWindow(QMainWindow):
         self.cancel_btn.show()
 
     def _cancel_jobs(self):
-        for j in (self._align_job, self._export_job):
+        for j in (self._align_job, self._export_job, getattr(self, "_fill_job", None)):
             if j is not None:
                 j.cancel()
         self.statusBar().showMessage("Cancelling…", 3000)
@@ -1028,12 +1167,15 @@ class MainWindow(QMainWindow):
         s = self.session
         mats = s.matrices()
         rect = s.crop_rect(mats)
-        W, H = s.ref_size()
         w, h = rect[2] - rect[0], rect[3] - rect[1]
         cov = s.coverage(mats, rect)
-        kept = min(w, W) * min(h, H) / (W * H) * 100
-        txt = f"Output: <b>{w} × {h}px</b> · {kept:.0f}% of the reference frame area"
-        if cov < 0.999:
+        area = float(np.mean([fw * fh for fw, fh in s.frame_sizes()]))
+        recon = s.project.recon.enabled
+        kept = min(100.0, w * h * (1.0 if recon else cov) / area * 100)
+        txt = f"Output: <b>{w} × {h}px</b> · keeps {kept:.0f}% of a frame's area"
+        if cov < 0.999 and recon:
+            txt += f" · <span style='color:#7cd67c'>{(1 - cov) * 100:.1f}% of the canvas is reconstructed in some frames</span>"
+        elif cov < 0.999:
             txt += f" · <span style='color:#f0b030'>{(1 - cov) * 100:.1f}% of the canvas is empty in some frames</span>"
         else:
             txt += " · fully covered (stable edges)"
@@ -1051,13 +1193,13 @@ class MainWindow(QMainWindow):
         p = al.decompose(mats[i], s.ref_size())
         L = max(s.ref_size())
         lines = [f"<b>Frame {i + 1}</b> ({self._id_label(s.project.source_ids()[i])}), {s.frame_sizes()[i][0]}×{s.frame_sizes()[i][1]}px"]
-        if i == s.ref_index():
+        if i == s.fixed_ref():
             lines.append("Reference frame (stays still)")
         lines.append(f"Shift {p.tx * L:+.1f}, {p.ty * L:+.1f}px · rotation {p.rotation:+.2f}°")
         lines.append(f"Scale {p.sx * 100:.2f}% × {p.sy * 100:.2f}%" + (f" · shear {p.shear:+.3f}" if abs(p.shear) > 1e-4 else ""))
         if abs(p.px) + abs(p.py) > 1e-5:
             lines.append(f"Perspective {p.px:+.3f}, {p.py:+.3f}")
-        if res is not None and i != s.ref_index():
+        if res is not None and i != s.ref_index():  # the measured frame has no match statistics
             r = res[i]
             col = "#7c7" if r.confidence > 0.75 else "#dc5" if r.confidence > 0.5 else "#e66"
             lines.append(f"Match confidence <span style='color:{col}'><b>{r.confidence * 100:.0f}%</b></span> · "
@@ -1239,7 +1381,7 @@ class MainWindow(QMainWindow):
         if self.anchor_btn.isChecked():
             self._drag = ("anchor", (pt.x(), pt.y()), None)
             return
-        if self.selected == s.ref_index():
+        if self.selected == s.fixed_ref():
             self.statusBar().showMessage("The reference frame stays still; select another frame to move it, "
                                          "or change the reference.", 5000)
             self._drag = None
@@ -1309,10 +1451,13 @@ class MainWindow(QMainWindow):
     # ---- preview / playback
     def _render_preview(self):
         s = self.session
-        frames, rect, scale = s.render_preview(1400)
+        recon = s.project.recon.enabled
+        frames, rect, scale = s.render_preview(1400, fill=False)
         self._preview = frames
         self._preview_rect = rect
         self._preview_scale = scale
+        self._fill_maps = None
+        self._fill_stats = None
         raw, _ = s.preview_frames()
         self._raw_preview = raw
         tl = s.timeline()
@@ -1322,6 +1467,40 @@ class MainWindow(QMainWindow):
         self.timeline_slider.setValue(self._play_pos)
         self.timeline_slider.blockSignals(False)
         self._show_play_frame()
+        if recon:
+            self._start_fill(frames, rect, scale)
+        else:
+            self.fill_label.setText("")
+
+    def _start_fill(self, frames, rect, scale):
+        if self._fill_job is not None:
+            self._fill_job.cancel()
+        run = self.session.preview_fill_job(frames, rect, scale)
+        job = workers.Job(run)
+        token = object()
+        self._fill_token = token
+        job.signals.finished.connect(lambda res, t=token, j=job: self._fill_done(res, t, j))
+        job.signals.failed.connect(lambda msg, j=job: (self._fill_end(j), self.statusBar().showMessage(
+            f"Reconstruction failed: {msg}", 8000)))
+        job.signals.cancelled.connect(lambda j=job: self._fill_end(j))
+        self._fill_job = job
+        self.fill_label.setText("Reconstructing…")
+        workers.start(job)
+
+    def _fill_end(self, job):
+        if job is self._fill_job:
+            self._fill_job = None
+
+    def _fill_done(self, res, token, job):
+        self._fill_end(job)
+        if token is not getattr(self, "_fill_token", None):
+            return  # settings changed meanwhile; a newer job is on its way
+        frames, maps, stats = res
+        self._preview = frames
+        self._fill_maps = maps
+        self._fill_stats = stats
+        self._show_play_frame()
+        self._update_diag()
 
     def _show_play_frame(self):
         if not self._preview:
@@ -1329,12 +1508,130 @@ class MainWindow(QMainWindow):
         tl = self.session.timeline()
         idx, ms = tl[self._play_pos % len(tl)]
         if self.show_original.isChecked():
-            img = self._raw_preview[idx]
-            self.preview_view.set_image(img)
+            self.preview_view.set_image(self._raw_preview[idx])
         else:
-            self.preview_view.set_image(self._preview[idx])
+            img = self._preview[idx]
+            if self.show_fillmap.isChecked() and self._fill_maps is not None:
+                img = self._tint(img, self._fill_maps[idx])
+            self.preview_view.set_image(img)
         sid = self.session.project.source_ids()[idx]
         self.frame_label.setText(f"Frame {idx + 1} ({self._id_label(sid)}) · {ms} ms")
+        if self._fill_stats is not None:
+            st = self._fill_stats[idx]
+            self.fill_label.setText(f"Frame {idx + 1}: {st.donor * 100:.1f}% borrowed · {st.inpainted * 100:.1f}% "
+                                    f"inpainted · {st.unresolved * 100:.1f}% empty")
+
+    @staticmethod
+    def _tint(img, fmap):
+        rgba = to_uint8(img).copy()
+        colours = {1: (60, 220, 90), 2: (60, 220, 90), 3: (60, 220, 90), 4: (60, 220, 90),
+                   INPAINT: (255, 210, 0), UNRESOLVED: (255, 40, 40)}
+        rgb = rgba[:, :, :3].astype(np.float32)
+        for code, col in colours.items():
+            m = fmap == code
+            if m.any():
+                rgb[m] = rgb[m] * 0.45 + np.array(col, np.float32) * 0.55
+        rgba[:, :, :3] = np.clip(rgb, 0, 255).astype(np.uint8)
+        rgba[:, :, 3] = np.where(fmap == UNRESOLVED, 255, rgba[:, :, 3])
+        return rgba
+
+    # ---- mask brush
+    def _current_play_frame(self) -> int:
+        tl = self.session.timeline()
+        return tl[self._play_pos % len(tl)][0]
+
+    def _brush_mode_changed(self):
+        if self.brush_mode.currentData():
+            if self._play_timer.isActive():
+                self.toggle_play()
+            if not self.session.project.recon.enabled:
+                self.statusBar().showMessage("The mask brush controls reconstruction; turn on "
+                                             "'Fill missing edges' to see its effect.", 6000)
+            self.show_fillmap.setChecked(True)
+        self.preview_view.setCursor(Qt.CrossCursor if self.brush_mode.currentData() else Qt.ArrowCursor)
+
+    def _to_ref(self, pt: QPointF):
+        rect, sc = self._preview_rect, self._preview_scale
+        return pt.x() / sc + rect[0], pt.y() / sc + rect[1]
+
+    def _brush_radius_ref(self) -> float:
+        return self.brush_size.value() / 2 / max(self.preview_view.view_scale(), 1e-6) / self._preview_scale
+
+    def _brush_press(self, pt, mods):
+        mode = self.brush_mode.currentData()
+        if not mode or not self._preview or self.show_original.isChecked():
+            return
+        if self._play_timer.isActive():
+            self.toggle_play()
+        value = {1: 1, 2: 2, 3: 0}[mode]
+        self._brush_stroke = (self._current_play_frame(), value, [pt])
+        self.preview_view.update()
+
+    def _brush_drag(self, pt, mods):
+        self._brush_hover_pt = pt
+        if self._brush_stroke is None:
+            return
+        pts = self._brush_stroke[2]
+        last = pts[-1]
+        r_img = self.brush_size.value() / 2 / max(self.preview_view.view_scale(), 1e-6)
+        if math.hypot(pt.x() - last.x(), pt.y() - last.y()) > r_img * 0.35:
+            pts.append(pt)
+        self.preview_view.update()
+
+    def _brush_release(self, pt, mods):
+        if self._brush_stroke is None:
+            return
+        idx, value, pts = self._brush_stroke
+        self._brush_stroke = None
+        sid = self.session.project.source_ids()[idx]
+        r = self._brush_radius_ref()
+        lst = self.session.project.recon.strokes.setdefault(sid, [])
+        for p_ in pts:
+            x, y = self._to_ref(p_)
+            lst.append([round(x, 1), round(y, 1), round(r, 1), value])
+        self._changed("recon")
+
+    def _brush_hover(self, pt):
+        self._brush_hover_pt = pt
+        if self.brush_mode.currentData():
+            self.preview_view.update()
+
+    def _clear_strokes(self):
+        if not self.session.has_sources or not self._preview:
+            return
+        sid = self.session.project.source_ids()[self._current_play_frame()]
+        if self.session.project.recon.strokes.pop(sid, None) is not None:
+            self._changed("recon")
+
+    def _preview_overlay(self, p, tw, scale):
+        if not self._preview or self.show_original.isChecked():
+            return
+        show = self.show_fillmap.isChecked() or self.brush_mode.currentData()
+        rect, sc = self._preview_rect, self._preview_scale
+        if show:
+            sid = self.session.project.source_ids()[self._current_play_frame()]
+            cols = {1: QColor(80, 140, 255, 90), 2: QColor(80, 255, 140, 90), 0: QColor(0, 0, 0, 0)}
+            p.setPen(Qt.NoPen)
+            for x, y, r, v in self.session.project.recon.strokes.get(sid, []):
+                if v == 0:
+                    continue
+                p.setBrush(cols[v])
+                c = tw((x - rect[0]) * sc, (y - rect[1]) * sc)
+                rr = r * sc * scale
+                p.drawEllipse(c, rr, rr)
+        if self._brush_stroke is not None:
+            idx, value, pts = self._brush_stroke
+            col = {1: QColor(80, 140, 255, 140), 2: QColor(80, 255, 140, 140), 0: QColor(255, 255, 255, 90)}[value]
+            p.setPen(Qt.NoPen)
+            p.setBrush(col)
+            rr = self.brush_size.value() / 2
+            for q in pts:
+                p.drawEllipse(tw(q.x(), q.y()), rr, rr)
+        if self.brush_mode.currentData() and self._brush_hover_pt is not None:
+            p.setPen(QPen(QColor(255, 255, 255, 200), 1))
+            p.setBrush(Qt.NoBrush)
+            rr = self.brush_size.value() / 2
+            p.drawEllipse(tw(self._brush_hover_pt.x(), self._brush_hover_pt.y()), rr, rr)
 
     def toggle_play(self):
         if self._play_timer.isActive():
@@ -1382,7 +1679,7 @@ class MainWindow(QMainWindow):
         if k in (Qt.Key_1, Qt.Key_2, Qt.Key_3, Qt.Key_4) and not (ev.modifiers() & Qt.ControlModifier):
             self._select_frame(k - Qt.Key_1)
             return
-        if self.tabs.currentIndex() == 1 and self.session.has_sources and self.selected != self.session.ref_index():
+        if self.tabs.currentIndex() == 1 and self.session.has_sources and self.selected != self.session.fixed_ref():
             step = 10.0 if ev.modifiers() & Qt.ShiftModifier else 1.0
             adj = self.session.project.adjust_for(self.session.project.source_ids()[self.selected])
             moves = {Qt.Key_Left: (-step, 0), Qt.Key_Right: (step, 0), Qt.Key_Up: (0, -step), Qt.Key_Down: (0, step)}

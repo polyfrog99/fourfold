@@ -281,3 +281,95 @@ def test_project_roundtrip_and_session(tmp_path):
     s2.reload_sources()
     assert s2.alignment_ready()  # cached alignment restored
     assert np.allclose(s2.matrices()[1], s.matrices()[1])
+
+
+def test_average_reference_reduces_largest_correction():
+    base = scene(seed=7)
+    size = (base.shape[1], base.shape[0])
+    Hs = [np.eye(3)] + [compose(Params(tx=0.012 * i, rotation=0.6 * i), size) for i in (1, 2, 3)]
+    frames = [warp(base, H) for H in Hs]
+    s = Session()
+    s.files = {str(i + 1): f for i, f in enumerate(frames)}
+    s.project.source_mode = "separate"
+    s.project.split.order = ["1", "2", "3", "4"]
+    s.project.align.method = "euclidean"
+    s.run_alignment()
+    area = lambda r: (r[2] - r[0]) * (r[3] - r[1])
+    fixed = area(s.crop_rect())
+    rot_fixed = max(abs(decompose(m, size).rotation) for m in s.matrices())
+    s.project.align.reference = -1
+    avg = area(s.crop_rect())
+    rot_avg = max(abs(decompose(m, size).rotation) for m in s.matrices())
+    assert rot_avg < rot_fixed * 0.6
+    assert avg > fixed
+    assert s.coverage() > 0.999
+
+
+# ------------------------------------------------------------------------- reconstruction
+
+from fourframes.core.reconstruction import ReconSettings, reconstruct, donor_order, INPAINT, UNRESOLVED
+
+
+def _canvas_frames(shifts, subject=None, seed=11):
+    """Aligned frames on a common canvas: each frame only covers part of the scene."""
+    scene_img = scene(700, 500, seed=seed)
+    frames = []
+    for i, (x0, y0) in enumerate(shifts):
+        f = np.zeros((500, 700, 4), np.uint8)
+        f[:, :, :3] = scene_img
+        if subject is not None and subject[0] == i:
+            _, (sx, sy, sw, sh) = subject
+            f[sy:sy + sh, sx:sx + sw, :3] = (250, 20, 200)  # bright moving object
+        f[:, :, 3] = 0
+        f[max(0, y0):500 + min(0, y0), max(0, x0):700 + min(0, x0), 3] = 255
+        frames.append(f)
+    return scene_img, frames
+
+
+def test_donor_order():
+    assert donor_order(0, 4, "previous") == [3, 2, 1]
+    assert donor_order(0, 4, "next") == [1, 2, 3]
+    assert donor_order(1, 4, "nearest")[:2] == [0, 2]
+    assert donor_order(1, 4, "frame", 3)[0] == 3
+
+
+def test_reconstruction_fills_static_background_exactly():
+    truth, frames = _canvas_frames([(0, 0), (30, 0), (0, 25), (-20, -10)])
+    out, maps, stats = reconstruct(frames, ReconSettings(enabled=True, inpaint=False, blend=0.0))
+    f1, m1 = out[1], maps[1]
+    filled = (m1 >= 1) & (m1 <= 4)
+    assert filled[:, :30].mean() > 0.95            # the 30 px strip frame 1 lacks was filled
+    err = np.abs(f1[:, :, :3].astype(int) - truth.astype(int))[filled].mean()
+    assert err < 3.0                               # and it matches the real scene
+    assert (f1[:, :30, 3] == 255).mean() > 0.95
+
+
+def test_reconstruction_never_copies_a_moving_subject():
+    # frame 0 has a bright object exactly where frame 1 is missing pixels; frame 2 and 3 show background there
+    truth, frames = _canvas_frames([(0, 0), (60, 0), (0, 0), (0, 0)], subject=(0, (5, 200, 40, 60)))
+    out, maps, _ = reconstruct(frames, ReconSettings(enabled=True, donor="previous", inpaint=False))
+    region = out[1][200:260, 5:45, :3].astype(int)
+    magenta = (region[:, :, 0] > 200) & (region[:, :, 1] < 60) & (region[:, :, 2] > 150)
+    assert magenta.mean() < 0.02, "subject was copied (ghost)"
+    # the region should come from an agreeing donor instead
+    assert ((maps[1][200:260, 5:45] >= 1) & (maps[1][200:260, 5:45] <= 4)).mean() > 0.8
+
+
+def test_blocked_strokes_and_inpainting_limits():
+    truth, frames = _canvas_frames([(0, 0), (30, 0), (0, 0), (0, 0)])
+    strokes = [np.zeros((500, 700), np.uint8) for _ in range(4)]
+    strokes[1][:, :30] = 1  # never fill this strip of frame 1 from donors
+    out, maps, _ = reconstruct(frames, ReconSettings(enabled=True, inpaint=True, inpaint_size=0.01), strokes)
+    strip = maps[1][:, :30]
+    assert not ((strip >= 1) & (strip <= 4)).any()
+    assert (strip == UNRESOLVED).mean() > 0.6     # too wide to inpaint: left empty, not invented
+    assert (out[1][:, :30, 3][strip == UNRESOLVED] == 0).all()
+
+
+def test_reconstruction_crop_keeps_more():
+    sizes = [(800, 600)] * 4
+    mats = [np.eye(3)] + [compose(Params(tx=0.03 * i, ty=-0.02 * i), (800, 600)) for i in (1, 2, 3)]
+    strict = compute_crop(sizes, mats, (800, 600), CropSettings(mode="auto"))
+    loose = compute_crop(sizes, mats, (800, 600), CropSettings(mode="auto"), min_cover=2, grow=200)
+    area = lambda r: (r[2] - r[0]) * (r[3] - r[1])
+    assert area(loose) > area(strict) * 1.1

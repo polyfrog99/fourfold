@@ -66,17 +66,34 @@ def union_bbox(frame_sizes, matrices) -> tuple[int, int, int, int]:
     return int(x0), int(y0), int(x1), int(y1)
 
 
-def common_mask(frame_sizes, matrices, ref_size, scale: float) -> np.ndarray:
-    """Pixels (in a downscaled reference grid) covered by every transformed frame."""
+def common_mask(frame_sizes, matrices, ref_size, scale: float, min_cover: int | None = None,
+                grow: float = 0.0) -> np.ndarray:
+    """Pixels (in a downscaled reference grid) covered by every transformed frame.
+
+    With ``min_cover`` (reconstruction), a pixel only needs that many frames to cover it, and must
+    lie within ``grow`` full-resolution pixels of every frame (the maximum fill distance).
+    """
     w, h = ref_size
     mw, mh = max(1, round(w * scale)), max(1, round(h * scale))
     S = np.diag([mw / w, mh / h, 1.0])
-    mask = np.ones((mh, mw), np.uint8)
+    masks = []
     for (fw, fh), H in zip(frame_sizes, matrices):
         poly = project_points(S @ H, corners((fw, fh))).astype(np.float32)
         m = np.zeros((mh, mw), np.uint8)
         cv2.fillConvexPoly(m, np.round(poly * 16).astype(np.int32), 1, lineType=cv2.LINE_8, shift=4)
-        mask &= m
+        masks.append(m)
+    if min_cover is None or min_cover >= len(masks):
+        mask = np.ones((mh, mw), np.uint8)
+        for m in masks:
+            mask &= m
+    else:
+        count = np.sum(masks, axis=0)
+        mask = (count >= max(1, min_cover)).astype(np.uint8)
+        g = grow * mw / w
+        if g > 0:
+            for m in masks:
+                d = cv2.distanceTransform((1 - m).astype(np.uint8), cv2.DIST_L2, 3)
+                mask &= (d <= g).astype(np.uint8)
     # stay a pixel inside the edge so interpolation never pulls in empty border
     return cv2.erode(mask, np.ones((3, 3), np.uint8))
 
@@ -149,7 +166,8 @@ def _fit_aspect(rect, aspect):
     return (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
 
 
-def compute_crop(frame_sizes, matrices, ref_size, s: CropSettings) -> tuple[int, int, int, int]:
+def compute_crop(frame_sizes, matrices, ref_size, s: CropSettings, min_cover: int | None = None,
+                 grow: float = 0.0) -> tuple[int, int, int, int]:
     """Return the output rectangle (x0, y0, x1, y1) in reference pixels. May extend beyond the
     reference frame (for 'full' or negative extra crop), in which case empty areas are transparent."""
     W, H_ = ref_size
@@ -161,7 +179,7 @@ def compute_crop(frame_sizes, matrices, ref_size, s: CropSettings) -> tuple[int,
         x0, y0, x1, y1 = s.manual
         rect = (x0 * W, y0 * H_, x1 * W, y1 * H_)
     elif s.mode == "fixed":
-        auto = compute_crop(frame_sizes, matrices, ref_size, CropSettings(mode="auto"))
+        auto = compute_crop(frame_sizes, matrices, ref_size, CropSettings(mode="auto"), min_cover, grow)
         cx, cy = (auto[0] + auto[2]) / 2, (auto[1] + auto[3]) / 2
         fw, fh = max(8, int(s.fixed_w)), max(8, int(s.fixed_h))
         # offset moves the canvas centre towards the reference frame edges
@@ -171,7 +189,7 @@ def compute_crop(frame_sizes, matrices, ref_size, s: CropSettings) -> tuple[int,
         return (x0, y0, x0 + fw, y0 + fh)
     else:  # auto
         scale = min(1.0, 700.0 / max(W, H_))
-        mask = common_mask(frame_sizes, matrices, ref_size, scale)
+        mask = common_mask(frame_sizes, matrices, ref_size, scale, min_cover, grow)
         mh, mw = mask.shape
         r = largest_rect(mask, aspect)
         rect = (r[0] * W / mw, r[1] * H_ / mh, r[2] * W / mw, r[3] * H_ / mh)

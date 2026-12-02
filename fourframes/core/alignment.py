@@ -28,7 +28,7 @@ METHOD_LABELS = {
 class AlignSettings:
     enabled: bool = True
     method: str = "similarity"
-    reference: int = 0               # index into the playback order
+    reference: int = 0               # index into the playback order; -1 = average of all frames
     strategy: str = "reference"      # "reference": all vs reference, "sequential": chain neighbours
     strength: float = 1.0            # 0..1 scales the transform towards identity
     max_shift: float = 0.15          # fraction of the frame's longer side
@@ -55,8 +55,21 @@ class AlignSettings:
 
     def key(self):
         """Settings that affect the automatic estimate (strength/limits are applied afterwards)."""
-        return (self.method, self.reference, self.strategy, self.features, round(self.match_ratio, 3),
+        return (self.method, estimation_reference(self), self.strategy, self.features, round(self.match_ratio, 3),
                 self.refine_ecc, self.ignore_motion, tuple(self.anchor) if self.anchor else None, self.work_size)
+
+
+def estimation_reference(s: "AlignSettings") -> int:
+    """Frame that measurements are made against. With the 'average' reference (-1), frame 1 is
+    measured against and the result is re-expressed relative to the average position afterwards."""
+    return int(s.reference) if int(s.reference) >= 0 else 0
+
+
+def average_transform(mats, size) -> np.ndarray:
+    """A transform halfway between all of ``mats`` (parameters averaged about the frame centre)."""
+    ps = [decompose(m, size) for m in mats]
+    avg = Params(**{k: float(np.mean([getattr(p, k) for p in ps])) for k in Params.__dataclass_fields__})
+    return compose(avg, size)
 
 
 @dataclass

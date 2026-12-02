@@ -20,6 +20,7 @@ from .export import ExportSettings
 from .imageio import load_image, downscale
 from .importer import SplitSettings, split_grid, detect_split, quadrant_rects
 from .render import canvas_matrix, warp_rgba, exposure_gains
+from .reconstruction import ReconSettings, reconstruct, rasterize_strokes, Analysis
 
 PROJECT_VERSION = 1
 BACKGROUNDS = {"black": (0, 0, 0), "white": (1, 1, 1), "grey": (0.5, 0.5, 0.5)}
@@ -35,6 +36,7 @@ class Project:
     manual: dict = field(default_factory=dict)   # source id -> ManualAdjust
     match_exposure: bool = False
     crop: CropSettings = field(default_factory=CropSettings)
+    recon: ReconSettings = field(default_factory=ReconSettings)
     playback: PlaybackSettings = field(default_factory=PlaybackSettings)
     export: ExportSettings = field(default_factory=ExportSettings)
     interp: str = "lanczos"
@@ -52,6 +54,7 @@ class Project:
             "manual": {k: v.to_dict() for k, v in self.manual.items()},
             "match_exposure": self.match_exposure,
             "crop": self.crop.to_dict(),
+            "recon": self.recon.to_dict(),
             "playback": self.playback.to_dict(),
             "export": self.export.to_dict(),
             "interp": self.interp,
@@ -69,6 +72,7 @@ class Project:
         p.manual = {k: ManualAdjust.from_dict(v) for k, v in (d.get("manual") or {}).items()}
         p.match_exposure = bool(d.get("match_exposure", False))
         p.crop = CropSettings.from_dict(d.get("crop"))
+        p.recon = ReconSettings.from_dict(d.get("recon"))
         p.playback = PlaybackSettings.from_dict(d.get("playback"))
         p.export = ExportSettings.from_dict(d.get("export"))
         p.interp = d.get("interp", "lanczos")
@@ -114,11 +118,12 @@ class Project:
 
 def apply_preset(project: Project, preset: dict):
     """Apply a preset (processing settings only; sources and manual tweaks are kept)."""
-    for key in ("align", "crop", "playback", "export"):
+    for key in ("align", "crop", "recon", "playback", "export"):
         if key in preset:
             cls = type(getattr(project, key))
             current = getattr(project, key).to_dict()
-            current.update({k: v for k, v in preset[key].items() if k not in ("reference", "anchor", "manual")})
+            current.update({k: v for k, v in preset[key].items()
+                            if k not in ("reference", "anchor", "manual", "strokes")})
             setattr(project, key, cls.from_dict(current))
     if "match_exposure" in preset:
         project.match_exposure = bool(preset["match_exposure"])
@@ -128,7 +133,9 @@ def apply_preset(project: Project, preset: dict):
 
 def make_preset(project: Project) -> dict:
     d = project.settings_only()
-    return {k: d[k] for k in ("align", "crop", "playback", "export", "match_exposure", "interp")}
+    out = {k: d[k] for k in ("align", "crop", "recon", "playback", "export", "match_exposure", "interp")}
+    out["recon"] = {k: v for k, v in out["recon"].items() if k != "strokes"}
+    return out
 
 
 class Session:
@@ -143,6 +150,8 @@ class Session:
         self._preview_cache: dict = {}
         self._align_results: dict = {}             # key -> list[AlignResult]
         self._gain_cache: dict = {}
+        self.last_fill = None                      # (fill maps, stats) of the last render
+        self._analysis = None                      # cached reconstruction analysis for previews
 
     # ---------------------------------------------------------------- loading
     def load_scan(self, path: str, detect: bool = True):
@@ -193,6 +202,7 @@ class Session:
     def invalidate(self):
         self._preview_cache.clear()
         self._gain_cache.clear()
+        self._analysis = None
 
     # ---------------------------------------------------------------- frames
     def frames(self) -> list[np.ndarray]:
@@ -205,7 +215,12 @@ class Session:
         return [(f.shape[1], f.shape[0]) for f in self.frames()]
 
     def ref_index(self) -> int:
-        return int(np.clip(self.project.align.reference, 0, 3))
+        """Frame whose pixel grid defines the output canvas (the measured reference)."""
+        return int(np.clip(al.estimation_reference(self.project.align), 0, 3))
+
+    def fixed_ref(self) -> int | None:
+        """Index of the frame that stays perfectly still, or None with the 'average' reference."""
+        return None if self.project.align.reference < 0 else self.ref_index()
 
     def ref_size(self) -> tuple[int, int]:
         return self.frame_sizes()[self.ref_index()]
@@ -260,17 +275,19 @@ class Session:
         p = self.project
         res = self.align_results() if p.align.enabled else None
         ref_size = self.ref_size()
+        raws = [np.eye(3) if res is None else r.matrix for r in (res or [None] * 4)]
+        average = p.align.reference < 0 and res is not None
+        if average:
+            # express every frame relative to the mean position, so each correction is as small as possible
+            A_inv = np.linalg.inv(al.average_transform(raws, ref_size))
+            raws = [A_inv @ r for r in raws]
         out = []
         for i, sid in enumerate(p.source_ids()):
             adj = p.manual.get(sid, ManualAdjust())
-            if res is None:
-                raw, method = np.eye(3), p.align.method
+            if res is None or (i == self.ref_index() and not average):
                 base = np.eye(3)
             else:
-                raw, method = res[i].matrix, p.align.method
-                base = al.constrain(raw, ref_size, method, p.align)
-            if i == self.ref_index():
-                base = np.eye(3)
+                base = al.constrain(raws[i], ref_size, p.align.method, p.align)
             out.append(al.manual_matrix(adj, ref_size) @ base)
         return out
 
@@ -295,19 +312,37 @@ class Session:
     # ---------------------------------------------------------------- canvas
     def crop_rect(self, mats=None) -> tuple[int, int, int, int]:
         mats = mats if mats is not None else self.matrices()
+        r = self.project.recon
+        if r.enabled and r.min_cover < 4:
+            return compute_crop(self.frame_sizes(), mats, self.ref_size(), self.project.crop,
+                                min_cover=r.min_cover, grow=r.max_distance * max(self.ref_size()))
         return compute_crop(self.frame_sizes(), mats, self.ref_size(), self.project.crop)
 
     def coverage(self, mats=None, rect=None) -> float:
+        """Fraction of the output covered by all four frames (the rest needs filling or stays empty)."""
         mats = mats if mats is not None else self.matrices()
         rect = rect or self.crop_rect(mats)
         return coverage(self.frame_sizes(), mats, self.ref_size(), rect)
 
-    def background(self):
-        return BACKGROUNDS.get(self.project.crop.background, (0, 0, 0))
+    def _stroke_maps(self, shape, rect, scale):
+        r = self.project.recon
+        if not r.strokes:
+            return None
+        return [rasterize_strokes(r.strokes.get(sid), shape, rect, scale) for sid in self.project.source_ids()]
 
-    # ---------------------------------------------------------------- rendering
-    def render_preview(self, max_side: int = 1200, rect=None) -> tuple[list[np.ndarray], tuple, float]:
-        """Processed frames at preview size (RGBA). Uses the same transforms as the export."""
+    def _reconstruct(self, frames, rect, scale, cancelled=None, analysis=None):
+        r = self.project.recon
+        if not r.enabled:
+            self.last_fill = None
+            return frames
+        out, maps, stats = reconstruct(frames, r, self._stroke_maps(frames[0].shape, rect, scale),
+                                       analysis=analysis, cancelled=cancelled)
+        self.last_fill = (maps, stats)
+        return out
+
+    def render_preview(self, max_side: int = 1200, rect=None, fill: bool = True):
+        """Processed frames at preview size (RGBA), using the same transforms as the export.
+        With ``fill=False`` reconstruction is skipped (the UI runs it in the background)."""
         mats = self.matrices()
         rect = rect or self.crop_rect(mats)
         frames, scales = self.preview_frames()
@@ -319,7 +354,27 @@ class Session:
         for f, s, M, g in zip(frames, scales, mats, gains):
             Mc = canvas_matrix(M, rect, out_scale, s)
             out.append(warp_rgba(f, Mc, size, "linear", g))
+        if fill:
+            out = self._reconstruct(out, rect, out_scale)
+        else:
+            self.last_fill = None
         return out, rect, out_scale
+
+    def preview_fill_job(self, frames, rect, scale):
+        """Everything a worker thread needs to reconstruct preview frames, as a snapshot.
+        Low-resolution analysis is cached between runs while the geometry stays the same."""
+        import copy
+        key = (rect, round(scale, 6), frames[0].shape, tuple(np.round(np.concatenate(
+            [m.ravel() for m in self.matrices()]), 4)), self.project.match_exposure)
+        if self._analysis is None or self._analysis[0] != key:
+            self._analysis = (key, Analysis(frames))
+        analysis = self._analysis[1]
+        settings = copy.deepcopy(self.project.recon)
+        strokes = self._stroke_maps(frames[0].shape, rect, scale)
+
+        def run(progress=None, cancelled=None):
+            return reconstruct(frames, settings, strokes, analysis=analysis, cancelled=cancelled)
+        return run
 
     def render_full(self, progress=None, cancelled=None) -> list[np.ndarray]:
         """Processed frames at full resolution, in playback order (RGBA, source bit depth)."""
@@ -335,7 +390,10 @@ class Session:
                 raise InterruptedError("Cancelled")
             out.append(warp_rgba(f, canvas_matrix(M, rect), size, self.project.interp, g))
             if progress:
-                progress((i + 1) / 4)
+                progress((i + 1) / (8 if self.project.recon.enabled else 4))
+        out = self._reconstruct(out, rect, 1.0, cancelled)
+        if progress:
+            progress(1.0)
         return out
 
     def timeline(self):
