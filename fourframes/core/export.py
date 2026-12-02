@@ -42,7 +42,7 @@ class ExportSettings:
     gif_palette: str = "global"  # "global" or "per-frame"
     gif_colors: int = 256
     frame_format: str = "png"    # png | tiff | jpg
-    include_original: bool = False
+    include_generated: bool = False  # frame export: also write interpolated frames (as a sequence)
 
     def to_dict(self):
         return asdict(self)

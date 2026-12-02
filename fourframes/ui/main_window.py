@@ -25,6 +25,7 @@ from ..core.importer import detect_split, DEFAULT_ORDER
 from ..core.project import Project, Session, apply_preset, make_preset
 from ..core.render import canvas_matrix, warp_rgba, flatten
 from ..core.reconstruction import DONOR_MODES, INPAINT, UNRESOLVED
+from ..core.interpolation import ENGINES, SAFEGUARDS, rife_available, install_rife
 from .widgets import ImageView, Section, SliderSpin, to_qimage, draw_dashed_rect
 from . import workers
 
@@ -302,9 +303,14 @@ class MainWindow(QMainWindow):
         set_combo(self.speed, 1.0)
         self.speed.currentIndexChanged.connect(self._update_timer)
         ctrl.addWidget(self.speed)
+        self.show_interp = QCheckBox("Interpolated")
+        self.show_interp.setChecked(True)
+        self.show_interp.setToolTip("Untick to compare with the four real frames only")
+        self.show_interp.toggled.connect(lambda _: (self._sync_slider(), self._show_play_frame()))
+        ctrl.addWidget(self.show_interp)
         self.show_original = QCheckBox("Original (unprocessed)")
         self.show_original.setToolTip("Compare against the untouched exposures")
-        self.show_original.toggled.connect(lambda _: self._show_play_frame())
+        self.show_original.toggled.connect(lambda _: (self._sync_slider(), self._show_play_frame()))
         ctrl.addWidget(self.show_original)
         pv_lay.addLayout(ctrl)
         tools = QHBoxLayout()
@@ -344,6 +350,8 @@ class MainWindow(QMainWindow):
         self._fill_maps = None
         self._fill_stats = None
         self._fill_job = None
+        self._play_images = None
+        self._play_tl = None
         self.tabs.addTab(pv_tab, "3 · Preview")
 
         # ---------------- right: settings
@@ -356,6 +364,7 @@ class MainWindow(QMainWindow):
         self._build_manual_section(sp)
         self._build_crop_section(sp)
         self._build_recon_section(sp)
+        self._build_interp_section(sp)
         self._build_playback_section(sp)
         self._build_export_section(sp)
         sp.addStretch(1)
@@ -622,11 +631,58 @@ class MainWindow(QMainWindow):
         self.recon_grain = QCheckBox("Add matching grain to inpainted areas")
         self.recon_grain.toggled.connect(lambda _: self._recon_changed())
         adv.add(self.recon_grain)
+        self.recon_bg = combo({"black": "Black", "white": "White", "grey": "Grey",
+                               "transparent": "Transparent (PNG/TIFF/WebP)"},
+                              "Colour used where no frame can supply pixels (same as Crop ▸ Empty areas)")
+        self.recon_bg.currentIndexChanged.connect(self._recon_bg_changed)
+        self.recon_rows.append(sec.add(row("Unfilled areas", self.recon_bg)))
         note = QLabel("Check the result in Preview with <i>Show fill map</i>. Paint with the mask brush "
                       "to stop filling where something moved.")
         note.setWordWrap(True)
         note.setStyleSheet("color:#999;")
         self.recon_rows.append(sec.add(note))
+
+    def _build_interp_section(self, parent):
+        sec = Section("Interpolation (in-between frames)", expanded=False)
+        parent.addWidget(sec)
+        self.interp_enabled = QCheckBox("Generate in-between frames")
+        self.interp_enabled.setToolTip("Adds generated frames between the four exposures for smoother motion. "
+                                       "The real exposures are never changed.")
+        self.interp_enabled.toggled.connect(lambda _: self._interp_changed())
+        sec.add(self.interp_enabled)
+        self.interp_factor = combo({2: "2× (1 new frame per gap)", 3: "3× (2 new frames)", 4: "4× (3 new frames)"})
+        self.interp_factor.currentIndexChanged.connect(lambda _: self._interp_changed())
+        self.interp_rows = [sec.add(row("Frame count", self.interp_factor))]
+        self.interp_engine = combo(ENGINES)
+        self.interp_engine.currentIndexChanged.connect(lambda _: self._interp_changed())
+        self.interp_rows.append(sec.add(row("Engine", self.interp_engine)))
+        self.rife_btn = QPushButton("Download RIFE…")
+        self.rife_btn.setToolTip("One-time download of rife-ncnn-vulkan (MIT licence) from GitHub. "
+                                 "Uses your graphics card through Vulkan, or the CPU.")
+        self.rife_btn.clicked.connect(self._install_rife)
+        self.interp_rows.append(sec.add(self.rife_btn))
+        self.interp_safeguard = combo(SAFEGUARDS, "What happens where motion is too large or unclear to "
+                                                  "interpolate: a soft cross-fade, or showing the nearest real frame.")
+        self.interp_safeguard.currentIndexChanged.connect(lambda _: self._interp_changed())
+        self.interp_rows.append(sec.add(row("Unclear motion", self.interp_safeguard)))
+        self.interp_motion = SliderSpin("Max motion", 1, 30, 0.5, 1, " %",
+                                        "Movement larger than this (% of the long side) is not interpolated")
+        self.interp_motion.valueChanged.connect(lambda _: self._interp_changed())
+        self.interp_rows.append(sec.add(self.interp_motion))
+        self.interp_strict = SliderSpin("Strictness", 0, 100, 1, 0, " %",
+                                        "Higher = falls back to the safeguard sooner (fewer warping artefacts)")
+        self.interp_strict.valueChanged.connect(lambda _: self._interp_changed())
+        self.interp_rows.append(sec.add(self.interp_strict))
+        self.include_generated = QCheckBox("Frame export includes generated frames")
+        self.include_generated.setToolTip("Individual frame export writes the whole interpolated sequence "
+                                          "instead of only the four exposures")
+        self.include_generated.toggled.connect(lambda _: self._interp_changed())
+        self.interp_rows.append(sec.add(self.include_generated))
+        note = QLabel("Works best when subjects move a little between exposures. Untick <i>Interpolated</i> "
+                      "under the preview to compare with the original four frames.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#999;")
+        self.interp_rows.append(sec.add(note))
 
     def _build_playback_section(self, parent):
         sec = Section("Playback")
@@ -758,6 +814,15 @@ class MainWindow(QMainWindow):
             self.offset_y.setValue(c.offset_y)
             set_combo(self.background, c.background)
             set_combo(self.interp, p.interp)
+            set_combo(self.recon_bg, c.background)
+            it = p.interpolation
+            self.interp_enabled.setChecked(it.enabled)
+            set_combo(self.interp_factor, int(it.factor))
+            set_combo(self.interp_engine, it.engine)
+            set_combo(self.interp_safeguard, it.safeguard)
+            self.interp_motion.setValue(it.max_motion * 100)
+            self.interp_strict.setValue(it.strictness * 100)
+            self.include_generated.setChecked(p.export.include_generated)
             r = p.recon
             self.recon_enabled.setChecked(r.enabled)
             set_combo(self.min_cover, int(r.min_cover))
@@ -825,6 +890,12 @@ class MainWindow(QMainWindow):
         for w in self.recon_rows:
             w.setVisible(on)
         self.donor_frame_row.setVisible(on and self.donor_mode.currentData() == "frame")
+        ion = self.interp_enabled.isChecked()
+        for w in self.interp_rows:
+            w.setVisible(ion)
+        have_rife = rife_available()
+        self.rife_btn.setVisible(ion and not have_rife and self.interp_engine.currentData() == "rife")
+        self.rife_btn.setText("Download RIFE…")
         fmt = self.fmt.currentData()
         video = fmt in ("mp4_h264", "mp4_h265")
         show = {
@@ -940,6 +1011,9 @@ class MainWindow(QMainWindow):
         c.fixed_w, c.fixed_h = self.fixed_w.value(), self.fixed_h.value()
         c.offset_x, c.offset_y = self.offset_x.value(), self.offset_y.value()
         c.background = self.background.currentData()
+        self._syncing = True
+        set_combo(self.recon_bg, c.background)
+        self._syncing = False
         self._update_visibility()
         self._changed("crop")
 
@@ -961,6 +1035,45 @@ class MainWindow(QMainWindow):
         r.add_grain = self.recon_grain.isChecked()
         self._update_visibility()
         self._changed("recon")
+
+    def _recon_bg_changed(self):
+        if self._syncing:
+            return
+        set_combo(self.background, self.recon_bg.currentData())  # triggers _crop_changed
+
+    def _interp_changed(self):
+        if self._syncing:
+            return
+        it = self.session.project.interpolation
+        it.enabled = self.interp_enabled.isChecked()
+        it.factor = int(self.interp_factor.currentData())
+        it.engine = self.interp_engine.currentData()
+        it.safeguard = self.interp_safeguard.currentData()
+        it.max_motion = self.interp_motion.value() / 100
+        it.strictness = self.interp_strict.value() / 100
+        self.session.project.export.include_generated = self.include_generated.isChecked()
+        if it.engine == "rife" and not rife_available():
+            self.statusBar().showMessage("RIFE isn't installed yet: optical flow is used until you download it.", 8000)
+        self._update_visibility()
+        self._changed("interp")
+
+    def _install_rife(self):
+        if QMessageBox.question(
+                self, "Download RIFE",
+                "This downloads the rife-ncnn-vulkan release from GitHub (about 430 MB, MIT licence) and keeps "
+                "only the program and one model (about 25 MB) in your user folder.\n\nDownload now?") \
+                != QMessageBox.Yes:
+            return
+        job = workers.Job(install_rife)
+        job.signals.progress.connect(self._job_progress)
+        job.signals.finished.connect(lambda res, j=job: (self._job_ended(j), self._update_visibility(),
+                                                         self.statusBar().showMessage("RIFE installed.", 6000),
+                                                         self._changed("interp")))
+        job.signals.failed.connect(lambda msg, j=job: self._job_failed("RIFE download failed", msg, j))
+        job.signals.cancelled.connect(lambda j=job: self._job_ended(j))
+        self._export_job = job  # shares the progress bar / cancel button
+        self._show_progress("Downloading RIFE…")
+        workers.start(job)
 
     def _manual_from_auto(self):
         if not self.session.has_sources:
@@ -1449,42 +1562,68 @@ class MainWindow(QMainWindow):
             self._changed("align_est")
 
     # ---- preview / playback
-    def _render_preview(self):
-        s = self.session
-        recon = s.project.recon.enabled
-        frames, rect, scale = s.render_preview(1400, fill=False)
-        self._preview = frames
-        self._preview_rect = rect
-        self._preview_scale = scale
-        self._fill_maps = None
-        self._fill_stats = None
-        raw, _ = s.preview_frames()
-        self._raw_preview = raw
-        tl = s.timeline()
+    def _play_timeline(self):
+        if self._play_tl is not None and self.show_interp.isChecked() and not self.show_original.isChecked():
+            return self._play_tl
+        return self.session.timeline()
+
+    def _sync_slider(self):
+        tl = self._play_timeline()
         self.timeline_slider.blockSignals(True)
         self.timeline_slider.setRange(0, len(tl) - 1)
         self._play_pos = min(self._play_pos, len(tl) - 1)
         self.timeline_slider.setValue(self._play_pos)
         self.timeline_slider.blockSignals(False)
+
+    def _render_preview(self):
+        s = self.session
+        recon = s.project.recon.enabled
+        interp = s.project.interpolation.enabled and s.project.interpolation.factor > 1
+        frames, rect, scale = s.render_preview(1400 if not interp else 1100, fill=False)
+        self._preview = frames
+        self._preview_rect = rect
+        self._preview_scale = scale
+        self._fill_maps = None
+        self._fill_stats = None
+        self._play_images = None
+        self._play_tl = None
+        raw, _ = s.preview_frames()
+        self._raw_preview = raw
+        self._sync_slider()
         self._show_play_frame()
-        if recon:
-            self._start_fill(frames, rect, scale)
+        if recon or interp:
+            self._start_fill(frames, rect, scale, recon, interp)
         else:
             self.fill_label.setText("")
 
-    def _start_fill(self, frames, rect, scale):
+    def _start_fill(self, frames, rect, scale, recon=True, interp=False):
+        import copy
         if self._fill_job is not None:
             self._fill_job.cancel()
-        run = self.session.preview_fill_job(frames, rect, scale)
+        fill_run = self.session.preview_fill_job(frames, rect, scale) if recon else None
+        settings = copy.deepcopy(self.session.project.interpolation)
+        sess = self.session
+
+        def run(progress, cancelled):
+            if fill_run is not None:
+                f2, maps, stats = fill_run(cancelled=cancelled)
+            else:
+                f2, maps, stats = frames, None, None
+            if interp:
+                images, tl = sess.sequence(f2, cancelled=cancelled, settings=settings)
+            else:
+                images, tl = None, None
+            return f2, maps, stats, images, tl
+
         job = workers.Job(run)
         token = object()
         self._fill_token = token
         job.signals.finished.connect(lambda res, t=token, j=job: self._fill_done(res, t, j))
         job.signals.failed.connect(lambda msg, j=job: (self._fill_end(j), self.statusBar().showMessage(
-            f"Reconstruction failed: {msg}", 8000)))
+            f"Preview processing failed: {msg}", 8000)))
         job.signals.cancelled.connect(lambda j=job: self._fill_end(j))
         self._fill_job = job
-        self.fill_label.setText("Reconstructing…")
+        self.fill_label.setText("Reconstructing…" if recon else "Interpolating…")
         workers.start(job)
 
     def _fill_end(self, job):
@@ -1495,32 +1634,41 @@ class MainWindow(QMainWindow):
         self._fill_end(job)
         if token is not getattr(self, "_fill_token", None):
             return  # settings changed meanwhile; a newer job is on its way
-        frames, maps, stats = res
+        frames, maps, stats, images, tl = res
         self._preview = frames
         self._fill_maps = maps
         self._fill_stats = stats
+        self._play_images = images
+        self._play_tl = tl
+        if stats is None:
+            self.fill_label.setText("")
+        self._sync_slider()
         self._show_play_frame()
         self._update_diag()
 
     def _show_play_frame(self):
         if not self._preview:
             return
-        tl = self.session.timeline()
+        tl = self._play_timeline()
         idx, ms = tl[self._play_pos % len(tl)]
+        real = idx < 4
         if self.show_original.isChecked():
             self.preview_view.set_image(self._raw_preview[idx])
         else:
-            img = self._preview[idx]
-            if self.show_fillmap.isChecked() and self._fill_maps is not None:
+            img = self._preview[idx] if real else self._play_images[idx]
+            if self.show_fillmap.isChecked() and self._fill_maps is not None and real:
                 img = self._tint(img, self._fill_maps[idx])
             else:
                 bg = self.session.background()
                 if bg is not None:  # show exactly what the export will contain
                     img = flatten(img, bg)
             self.preview_view.set_image(img)
-        sid = self.session.project.source_ids()[idx]
-        self.frame_label.setText(f"Frame {idx + 1} ({self._id_label(sid)}) · {ms} ms")
-        if self._fill_stats is not None:
+        if real:
+            sid = self.session.project.source_ids()[idx]
+            self.frame_label.setText(f"Frame {idx + 1} ({self._id_label(sid)}) · {ms} ms")
+        else:
+            self.frame_label.setText(f"Generated frame · {ms} ms")
+        if self._fill_stats is not None and real:
             st = self._fill_stats[idx]
             self.fill_label.setText(f"Frame {idx + 1}: {st.donor * 100:.1f}% borrowed · {st.inpainted * 100:.1f}% "
                                     f"inpainted · {st.unresolved * 100:.1f}% empty")
@@ -1541,8 +1689,15 @@ class MainWindow(QMainWindow):
 
     # ---- mask brush
     def _current_play_frame(self) -> int:
-        tl = self.session.timeline()
-        return tl[self._play_pos % len(tl)][0]
+        """Real frame shown now (for a generated frame, the real frame it starts from)."""
+        tl = self._play_timeline()
+        idx = tl[self._play_pos % len(tl)][0]
+        if idx >= 4:
+            for k in range(self._play_pos, -1, -1):
+                if tl[k][0] < 4:
+                    return tl[k][0]
+            return 0
+        return idx
 
     def _brush_mode_changed(self):
         if self.brush_mode.currentData():
@@ -1651,7 +1806,7 @@ class MainWindow(QMainWindow):
     def _update_timer(self):
         if not self.session.has_sources:
             return
-        tl = self.session.timeline()
+        tl = self._play_timeline()
         ms = tl[self._play_pos % len(tl)][1]
         speed = self.speed.currentData() or 1.0
         self._play_timer.setInterval(max(10, int(ms / speed)))
@@ -1663,7 +1818,7 @@ class MainWindow(QMainWindow):
     def _step(self, d):
         if not self.session.has_sources:
             return
-        n = len(self.session.timeline())
+        n = len(self._play_timeline())
         self._play_pos = (self._play_pos + d) % n
         self.timeline_slider.blockSignals(True)
         self.timeline_slider.setValue(self._play_pos)

@@ -37,6 +37,12 @@ def warp_rgba(src: np.ndarray, M: np.ndarray, out_size, interp: str = "lanczos",
     ones = np.full(src.shape[:2], mv, dtype=src.dtype)
     alpha = cv2.warpPerspective(ones, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
                                 borderValue=0)
+    # Edge pixels were blended with the black border, i.e. they are premultiplied. Convert them to
+    # straight alpha so compositing onto white (or saving with transparency) shows no dark fringe.
+    edge = (alpha > 0) & (alpha < mv)
+    if edge.any():
+        a = alpha[edge].astype(np.float32)[:, None] / mv
+        rgb[edge] = np.clip(rgb[edge].astype(np.float32) / a + 0.5, 0, mv).astype(rgb.dtype)
     return np.dstack([rgb, alpha])
 
 

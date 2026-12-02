@@ -349,8 +349,28 @@ def _feature_estimate(ref: np.ndarray, mov: np.ndarray, method: str, s: AlignSet
     src = np.float32([km[m.queryIdx].pt for m in good])
     dst = np.float32([kr[m.trainIdx].pt for m in good])
     thr = max(1.5, math.hypot(*ref.shape[:2]) * 0.004)
-    out = spatial_ransac(method, src, dst,
-                         (ref.shape[1], ref.shape[0]), thr)
+    size = (ref.shape[1], ref.shape[0])
+    if method in ("affine", "homography"):
+        # Higher-order models overfit when they get to pick their own inliers (they can bend to
+        # fit part of a moving subject). Find the static background with the robust similarity
+        # model first, then fit the richer model only to matches near that background solution.
+        base = spatial_ransac("similarity", src, dst, size, thr)
+        if base is not None:
+            Hs, _ = base
+            near = np.linalg.norm(project(Hs, src) - dst, axis=1) < thr * 4
+            if near.sum() >= 12:
+                out = spatial_ransac(method, src[near], dst[near], size, thr)
+                if out is not None:
+                    H, inl_sub = out
+                    inl = np.zeros(len(src), bool)
+                    inl[np.nonzero(near)[0][inl_sub]] = True
+                    out = (H, inl)
+            else:
+                out = base
+        else:
+            out = spatial_ransac(method, src, dst, size, thr)
+    else:
+        out = spatial_ransac(method, src, dst, size, thr)
     if out is None:
         return None
     H, inl = out

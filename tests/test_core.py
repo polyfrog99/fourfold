@@ -402,3 +402,75 @@ def test_export_project_with_reconstruction_uses_background(tmp_path):
     s.project.export.format = "gif"
     s.project.crop.background = "black"
     assert Path(export_project(s, str(tmp_path / "a.gif"))).exists()
+
+
+# ----------------------------------------------------------------------------- interpolation
+
+from fourframes.core.interpolation import InterpSettings, canonical, expand_timeline, generate
+
+
+def test_expand_timeline_keeps_cycle_length():
+    tl = timeline(4, PlaybackSettings(duration_ms=120, mode="pingpong"))
+    for factor in (2, 3, 4):
+        entries, pairs = expand_timeline(tl, factor, loop=True)
+        assert len(entries) == len(tl) * factor
+        assert abs(sum(ms for _, ms in entries) - sum(ms for _, ms in tl)) <= len(entries)
+        assert all(isinstance(entries[k * factor][0], int) for k in range(len(tl)))
+    assert canonical((2, 1, 0.25)) == canonical((1, 2, 0.75)) == (1, 2, 0.75)
+    entries, _ = expand_timeline(tl, 1)
+    assert entries == tl
+
+
+def test_generate_static_scene_is_unchanged():
+    base = scene(480, 320, seed=5)
+    frames = [base.copy() for _ in range(4)]
+    tl = timeline(4, PlaybackSettings(duration_ms=100))
+    images, new_tl = generate(frames, tl, InterpSettings(enabled=True, factor=3))
+    assert len(new_tl) == 12
+    assert all(np.array_equal(images[i], frames[i]) for i in range(4))
+    for im in images[4:]:
+        assert np.abs(im.astype(int) - base.astype(int)).mean() < 1.0
+
+
+def test_generate_small_motion_lands_between():
+    base = scene(480, 320, seed=6)
+    shifted = [warp(base, compose(Params(tx=0.01 * i), (480, 320))) for i in range(4)]
+    tl = timeline(4, PlaybackSettings(duration_ms=100, mode="forward"))
+    images, new_tl = generate(shifted, tl, InterpSettings(enabled=True, factor=2), loop=False)
+    mid = images[new_tl[1][0]]  # halfway between frame 0 and 1
+    target = warp(base, compose(Params(tx=0.005), (480, 320)))
+    crop = (slice(40, -40), slice(40, -40))
+    err_flow = np.abs(mid[crop].astype(int) - target[crop].astype(int)).mean()
+    blend = (shifted[0].astype(int) + shifted[1].astype(int)) // 2
+    err_blend = np.abs(blend[crop] - target[crop].astype(int)).mean()
+    assert err_flow < err_blend * 0.7
+
+
+def test_generate_large_motion_falls_back():
+    base = scene(480, 320, seed=7)
+    frames = [warp(base, compose(Params(tx=0.25 * (i % 2)), (480, 320))) for i in range(4)]
+    tl = timeline(4, PlaybackSettings(duration_ms=100))
+    s = InterpSettings(enabled=True, factor=2, safeguard="hold")
+    images, new_tl = generate(frames, tl, s)
+    mid = images[new_tl[1][0]]  # a jump far beyond max motion: hold a real frame, don't invent one
+    crop = (slice(40, -40), slice(150, -40))
+    assert any(np.abs(mid[crop].astype(int) - f[crop].astype(int)).mean() < 3 for f in frames[:2])
+
+
+def test_export_project_with_interpolation(tmp_path):
+    from fourframes.core.project import export_project
+    base = scene(seed=22)
+    size = (base.shape[1], base.shape[0])
+    s = Session()
+    s.files = {str(i + 1): warp(base, compose(Params(tx=0.004 * i), size)) for i in range(4)}
+    s.project.source_mode = "separate"
+    s.project.split.order = ["1", "2", "3", "4"]
+    s.project.interpolation.enabled = True
+    s.project.interpolation.factor = 2
+    s.project.export.format = "frames"
+    s.project.export.frame_format = "png"
+    s.project.export.include_generated = True
+    assert len(export_project(s, str(tmp_path / "f"), "x")) > 4
+    s.project.export.format = "mp4_h264"
+    if format_available("mp4_h264"):
+        assert Path(export_project(s, str(tmp_path / "a.mp4"))).stat().st_size > 0

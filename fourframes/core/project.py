@@ -21,6 +21,7 @@ from .imageio import load_image, downscale
 from .importer import SplitSettings, split_grid, detect_split, quadrant_rects
 from .render import canvas_matrix, warp_rgba, exposure_gains
 from .reconstruction import ReconSettings, reconstruct, rasterize_strokes, Analysis
+from .interpolation import InterpSettings, generate as generate_inbetweens, default_rife_dir
 
 PROJECT_VERSION = 1
 BACKGROUNDS = {"black": (0, 0, 0), "white": (1, 1, 1), "grey": (0.5, 0.5, 0.5), "transparent": None}
@@ -37,6 +38,7 @@ class Project:
     match_exposure: bool = False
     crop: CropSettings = field(default_factory=CropSettings)
     recon: ReconSettings = field(default_factory=ReconSettings)
+    interpolation: InterpSettings = field(default_factory=InterpSettings)
     playback: PlaybackSettings = field(default_factory=PlaybackSettings)
     export: ExportSettings = field(default_factory=ExportSettings)
     interp: str = "lanczos"
@@ -55,6 +57,7 @@ class Project:
             "match_exposure": self.match_exposure,
             "crop": self.crop.to_dict(),
             "recon": self.recon.to_dict(),
+            "interpolation": self.interpolation.to_dict(),
             "playback": self.playback.to_dict(),
             "export": self.export.to_dict(),
             "interp": self.interp,
@@ -73,6 +76,7 @@ class Project:
         p.match_exposure = bool(d.get("match_exposure", False))
         p.crop = CropSettings.from_dict(d.get("crop"))
         p.recon = ReconSettings.from_dict(d.get("recon"))
+        p.interpolation = InterpSettings.from_dict(d.get("interpolation"))
         p.playback = PlaybackSettings.from_dict(d.get("playback"))
         p.export = ExportSettings.from_dict(d.get("export"))
         p.interp = d.get("interp", "lanczos")
@@ -118,7 +122,7 @@ class Project:
 
 def apply_preset(project: Project, preset: dict):
     """Apply a preset (processing settings only; sources and manual tweaks are kept)."""
-    for key in ("align", "crop", "recon", "playback", "export"):
+    for key in ("align", "crop", "recon", "interpolation", "playback", "export"):
         if key in preset:
             cls = type(getattr(project, key))
             current = getattr(project, key).to_dict()
@@ -133,7 +137,8 @@ def apply_preset(project: Project, preset: dict):
 
 def make_preset(project: Project) -> dict:
     d = project.settings_only()
-    out = {k: d[k] for k in ("align", "crop", "recon", "playback", "export", "match_exposure", "interp")}
+    out = {k: d[k] for k in ("align", "crop", "recon", "interpolation", "playback", "export", "match_exposure",
+                             "interp")}
     out["recon"] = {k: v for k, v in out["recon"].items() if k != "strokes"}
     return out
 
@@ -403,6 +408,15 @@ class Session:
     def timeline(self):
         return timeline(4, self.project.playback)
 
+    def sequence(self, frames, progress=None, cancelled=None, settings=None):
+        """Images and playback timeline, with generated in-between frames when interpolation is on.
+        The first four images are always the real exposures."""
+        st = settings or self.project.interpolation
+        if not st.enabled or st.factor <= 1:
+            return list(frames), self.timeline()
+        return generate_inbetweens(frames, self.timeline(), st, loop=True, progress=progress,
+                                   cancelled=cancelled, rife_dir=default_rife_dir())
+
 
 def export_project(session: "Session", target: str, stem: str = "frame", progress=None, cancelled=None):
     """Render at full resolution and export with the project's settings. Runs on a worker thread,
@@ -415,11 +429,17 @@ def export_project(session: "Session", target: str, stem: str = "frame", progres
     def prog(a, b):
         return (lambda v: progress(a + v * (b - a))) if progress else None
 
-    frames = sess.render_full(progress=prog(0.0, 0.5), cancelled=cancelled)
+    interp = project.interpolation.enabled and project.interpolation.factor > 1
+    frames = sess.render_full(progress=prog(0.0, 0.4 if interp else 0.5), cancelled=cancelled)
+    images, tl = sess.sequence(frames, progress=prog(0.4, 0.7), cancelled=cancelled) if interp \
+        else (frames, sess.timeline())
     bg = sess.background()
     if project.export.format == "frames":
+        if interp and project.export.include_generated:
+            # every image in playback order (one loop), so the folder can be used as an image sequence
+            return export_frames([images[i] for i, _ in tl], target, stem, project.export, bg)
         return export_frames(frames, target, stem, project.export, bg)
-    return export_animation(frames, sess.timeline(), target, project.export, bg,
+    return export_animation(images, tl, target, project.export, bg,
                             loop_count=project.playback.loop_count,
                             video_repeats=project.playback.video_repeats,
-                            progress=prog(0.5, 1.0), cancelled=cancelled)
+                            progress=prog(0.7 if interp else 0.5, 1.0), cancelled=cancelled)

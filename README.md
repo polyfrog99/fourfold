@@ -6,11 +6,13 @@ lines in a 2×2 scan, aligns the exposures on the static background, keeps as mu
 choose, and exports high-quality MP4, GIF, WebP or lossless files. Everything runs locally and nothing is
 uploaded.
 
-**Status: phases 1 and 2 are done.**
+**Status: phases 1, 2 and 3 are done.**
 - **Phase 1:** import and splitting, configurable and manual alignment, cropping, preview, MP4/GIF/WebP/
   lossless export, and projects with undo.
 - **Phase 2:** missing edges are reconstructed from the neighbouring frames, with ghost protection,
   inpainting, a fill map and paintable override masks.
+- **Phase 3:** optional in-between frames (2×/3×/4×) by optical flow or RIFE, with a safeguard for motion
+  too large to interpolate, and more robust affine/homography alignment.
 
 See "Roadmap" for what comes next.
 
@@ -67,13 +69,26 @@ python main.py                # optionally: python main.py scan.jpg  |  4 files 
      overlap. Wherever something moved, they are not copied.
    - Small leftover slivers are inpainted, with matching grain. Anything wider is left empty rather than
      invented. It is shown in the *Empty areas* colour (black by default; white, grey or transparent are
-     also available).
+     also available, also selectable as *Unfilled areas* in the Reconstruction section).
 6. **Preview** (tab 3) plays the real processed frames.
    - Tick *Original* to compare with the untouched exposures.
    - *Show fill map* tints borrowed pixels green, inpainted yellow and empty red.
    - The *mask brush* paints, per frame, where filling is blocked (protect a moving subject) or forced (allow
      an area the ghost guard rejected).
-7. **Export** (Ctrl+E) always renders from the full-resolution originals.
+7. **Interpolation** (optional): turn on *Generate in-between frames* and choose 2×, 3× or 4×.
+   - Each real frame keeps its place in the timing, and the generated frames share its duration, so the
+     loop length doesn't change. Tick *Interpolated* in the Preview to compare with the plain four frames.
+   - *Optical flow* (built in) works well for small and medium motion.
+   - *RIFE* is a neural interpolator and is better on large or complex motion. *Download RIFE…* fetches
+     rife-ncnn-vulkan (about 430 MB download, about 25 MB kept in `%USERPROFILE%\.fourframes\rife`). It
+     uses the GPU through Vulkan and falls back to the CPU.
+   - *Safeguard* decides what happens where motion can't be followed (too large, or flow that isn't
+     self-consistent): *Cross-fade* blends the two real frames there, *Hold* shows the nearer real frame.
+     *Max motion* and *Strictness* control how quickly that happens. ActionSampler frames are far apart in
+     time, so fast-moving limbs usually fall back. That is intentional: a blend is better than a smeared,
+     invented limb.
+   - *Include generated frames* (Export) decides whether frame-sequence exports contain the in-betweens.
+8. **Export** (Ctrl+E) always renders from the full-resolution originals.
 
 Projects (`.ffproj`, JSON) store every setting, manual tweak and the alignment result, so reopening is
 instant. Source images are never modified. Presets (*Edit ▸ Save settings as preset*) store processing
@@ -139,14 +154,19 @@ for a frame's missing edge.
 - Limits (max shift, rotation, scale, perspective) clamp the transform's parameters. *Strength* scales the
   parameters towards no correction; it never blends images.
 
-## Limitations (phase 1)
+## Limitations
 
 - **Parallax.** The four lenses sit a few centimetres apart, so near and far objects shift by different
   amounts between frames. One global transform can make the background *or* a near subject perfectly
   still, not both. Alignment favours the background by default; use the anchor region to choose something
   else.
-- *Homography* and *Affine* can overfit when matches are concentrated in one area. *Similarity* is the
-  robust default.
+- *Homography* and *Affine* are first fitted as a similarity, then refined only on matches that agree with
+  it, which stops them tilting the image to fit a few stray matches. *Similarity* is still the most robust
+  default; use homography for real perspective differences between lenses.
+- **Interpolation can't see behind things.** Areas revealed or hidden between two exposures are guessed.
+  Large motion falls back to a cross-fade or hold (see *Safeguard*).
+- **RIFE was not tested on Windows during development** (the sandbox couldn't run the downloaded binary).
+  If *Download RIFE* or RIFE interpolation fails, the error is in `%USERPROFILE%\.fourframes\error.log`.
 - **Reconstruction works best on static backgrounds.** Areas that only one frame sees can't be
   cross-checked, so their confidence is borrowed from the nearest place that can be checked. If a moving
   subject reaches the frame edge there, check the fill map and paint a block mask.
@@ -176,6 +196,8 @@ The tests cover the following:
 - Sequential chaining.
 - Crop coverage.
 - Reconstruction: exact background fill, no ghosting of a moving subject, masks, and wider crops.
+- Interpolation: timeline expansion, static scenes, motion landing between frames, and the large-motion
+  fallback.
 - Exact animation timing in MP4/GIF/WebP.
 - Project save/load.
 
@@ -193,6 +215,5 @@ The tests cover the following:
 
 ## Roadmap
 
-- **Phase 3:** optical-flow and RIFE interpolation, and better perspective handling.
 - **Phase 4:** animated JPEG XL.
 - **Phase 5:** batch processing and a Windows installer.
