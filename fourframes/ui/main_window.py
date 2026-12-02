@@ -86,6 +86,7 @@ class MainWindow(QMainWindow):
         self._undo: list[str] = []
         self._undo_pos = -1
         self._preview = []           # processed preview frames (RGBA)
+        self._disp_gen = None
         self._preview_rect = None
         self._preview_scale = 1.0
         self._raw_preview = []
@@ -1642,6 +1643,7 @@ class MainWindow(QMainWindow):
         interp = s.project.interpolation.enabled and s.project.interpolation.factor > 1
         frames, rect, scale = s.render_preview(1400 if not interp else 1100, fill=False)
         self._preview = frames
+        self._disp_gen = None
         self._preview_rect = rect
         self._preview_scale = scale
         self._fill_maps = None
@@ -1697,6 +1699,7 @@ class MainWindow(QMainWindow):
             return  # settings changed meanwhile; a newer job is on its way
         frames, maps, stats, images, tl = res
         self._preview = frames
+        self._disp_gen = None
         self._fill_maps = maps
         self._fill_stats = stats
         self._play_images = images
@@ -1716,14 +1719,7 @@ class MainWindow(QMainWindow):
         if self.show_original.isChecked():
             self.preview_view.set_image(self._raw_preview[idx])
         else:
-            img = self._preview[idx] if real else self._play_images[idx]
-            show_map = self.show_fillmap.isChecked() or bool(self.brush_mode.currentData())
-            if show_map and self._fill_maps is not None:
-                img = self._tint(img, idx)
-            bg = self.session.background()
-            if bg is not None:  # show exactly what the export will contain
-                img = flatten(img, bg)
-            self.preview_view.set_image(img)
+            self.preview_view.set_image(self._display_frame(idx))
         if real:
             sid = self.session.project.source_ids()[idx]
             self.frame_label.setText(f"Frame {idx + 1} ({self._id_label(sid)}) · {ms} ms")
@@ -1733,6 +1729,26 @@ class MainWindow(QMainWindow):
             st = self._fill_stats[idx]
             self.fill_label.setText(f"Frame {idx + 1}: {st.donor * 100:.1f}% borrowed · {st.inpainted * 100:.1f}% "
                                     f"inpainted · {st.unresolved * 100:.1f}% empty")
+
+    def _display_frame(self, idx):
+        """The processed frame as shown (fill-map tint, flattened on the background). Cached, so
+        playback runs at full speed once each frame has been shown."""
+        show_map = (self.show_fillmap.isChecked() or bool(self.brush_mode.currentData())) \
+            and self._fill_maps is not None
+        bg = self.session.background()
+        gen = (id(self._preview), id(self._play_images), id(self._fill_maps), show_map, bg,
+               self.session.project.interpolation.factor)
+        if getattr(self, "_disp_gen", None) != gen:
+            self._disp_gen, self._disp_cache = gen, {}
+        img = self._disp_cache.get(idx)
+        if img is None:
+            img = self._preview[idx] if idx < 4 else self._play_images[idx]
+            if show_map:
+                img = self._tint(img, idx)
+            if bg is not None:  # show exactly what the export will contain
+                img = flatten(img, bg)
+            self._disp_cache[idx] = img
+        return img
 
     def _tint(self, img, idx):
         """Fill-map colours, the same way the export applies them (generated frames blend the
