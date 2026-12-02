@@ -67,8 +67,9 @@ Run `build_installer.bat`. It needs `install.bat` to have been run first, and
 [Inno Setup 6](https://jrsoftware.org/isdl.php). It builds the app with PyInstaller, runs a headless
 self-test of the frozen app, and writes `dist\Fourfold-Setup-<version>.exe`.
 
-GitHub Actions does the same on every push. Pushing a tag such as `v1.0.0` publishes a release with the
-installer attached. The tag must match `__version__` in `fourframes/__init__.py`.
+GitHub Actions does the same on every push; the installer is kept as a build artifact. To publish a
+release, use *Releases ▸ Draft a new release* on GitHub with a tag such as `v1.0.0` (it must match
+`__version__` in `fourframes/__init__.py`); the installer is built and attached to the release automatically.
 
 ## Using it
 

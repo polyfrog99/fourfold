@@ -3,7 +3,8 @@ name: Build
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+  release:
+    types: [published]   # Releases ▸ Draft a new release ▸ tag vX.Y.Z: the installer is built and attached
   pull_request:
   workflow_dispatch:
 
@@ -36,7 +37,7 @@ jobs:
         shell: pwsh
         run: |
           $v = python packaging/make_version_info.py
-          if ("${{ github.ref_type }}" -eq "tag") {
+          if ("${{ github.event_name }}" -eq "release") {
             $tag = "${{ github.ref_name }}".TrimStart("v")
             if ($tag -ne $v) { throw "Tag v$tag doesn't match fourframes.__version__ $v" }
           }
@@ -62,7 +63,7 @@ jobs:
           name: Fourfold-Setup-${{ steps.v.outputs.version }}
           path: dist/Fourfold-Setup-*.exe
       - name: Publish release
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'release'
         uses: softprops/action-gh-release@v2
         with:
           files: dist/Fourfold-Setup-*.exe
