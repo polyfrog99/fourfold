@@ -6,13 +6,15 @@ lines in a 2×2 scan, aligns the exposures on the static background, keeps as mu
 choose, and exports high-quality MP4, GIF, WebP or lossless files. Everything runs locally and nothing is
 uploaded.
 
-**Status: phases 1, 2 and 3 are done.**
+**Status: phases 1 to 4 are done.**
 - **Phase 1:** import and splitting, configurable and manual alignment, cropping, preview, MP4/GIF/WebP/
   lossless export, and projects with undo.
 - **Phase 2:** missing edges are reconstructed from the neighbouring frames, with ghost protection,
   inpainting, a fill map and paintable override masks.
 - **Phase 3:** optional in-between frames (2×/3×/4×) by optical flow or RIFE, with a safeguard for motion
   too large to interpolate, and more robust affine/homography alignment.
+- **Phase 4:** animated JPEG XL, 16-bit JPEG XL frames, and *Export several formats* (render once, write
+  many).
 
 See "Roadmap" for what comes next.
 
@@ -106,7 +108,17 @@ settings only.
 | GIF | FFmpeg palette generation + Sierra dithering, with a global or per-frame palette. Exact per-frame timing. 256 colours is a hard GIF limit. |
 | Animated WebP | Full colour, lossy or lossless, keeps transparency. |
 | FFV1 / MKV | Lossless master for editing (16-bit if the source is 16-bit). |
-| Frames | PNG/TIFF (lossless, 16-bit, alpha) or JPEG. |
+| Animated JPEG XL | Much smaller than GIF/WebP at the same quality, exact per-frame timing, lossy or lossless, keeps transparency. Plays in Safari, recent Chrome/Edge (behind a flag in some versions), many image viewers and editors. |
+| Frames | PNG/TIFF (lossless, 16-bit, alpha), JPEG, or JPEG XL (16-bit, lossy or lossless). |
+
+**JPEG XL** uses the official libjxl encoder (`cjxl`). The first time you pick a JPEG XL format, *Download
+JPEG XL encoder…* fetches the libjxl Windows release from GitHub (about 50 MB download; only cjxl/djxl and
+the licences, about 10 MB, are kept in `%USERPROFILE%\.fourframes\jxl`). A `cjxl` on your PATH is used if
+present. *JPEG XL effort* trades encoding time for file size. Animated JPEG XL is 8-bit; frames keep 16-bit.
+
+**Export several formats…** (File menu, Ctrl+Shift+E, or the button under *Export…*) renders the frames once
+and writes every ticked format into one folder. Each format uses its own settings from the Export section.
+If one format fails, the others are still written and the failure is listed.
 
 Videos don't loop on their own in most players, so the animation cycle is repeated (*Repeat cycle*).
 
@@ -182,7 +194,9 @@ for a frame's missing edge.
   takes around 10 s.
 - Processing runs on the CPU (OpenCV is multi-threaded). An 8000×5400 16-bit scan aligns in about 5 s and
   renders in about 2 s. GPU acceleration is planned only where it clearly helps (RIFE interpolation).
-- JPEG XL import needs the optional `pillow-jxl-plugin` package.
+- JPEG XL *import* needs the optional `pillow-jxl-plugin` package (export uses cjxl, see above).
+- The JPEG XL encoder download was tested with libjxl's own tools on Linux; the Windows build is the
+  same official release but wasn't run during development.
 
 ## Tests
 
@@ -202,7 +216,7 @@ The tests cover the following:
 - Interpolation: timeline expansion, static scenes, motion landing between frames, and the large-motion
   fallback.
 - Fill-map colours in exports, including interpolated frames.
-- Exact animation timing in MP4/GIF/WebP.
+- Exact animation timing in MP4/GIF/WebP/JPEG XL, 16-bit JPEG XL frames, and multi-format export.
 - Project save/load.
 
 ## Troubleshooting
@@ -219,5 +233,4 @@ The tests cover the following:
 
 ## Roadmap
 
-- **Phase 4:** animated JPEG XL.
 - **Phase 5:** batch processing and a Windows installer.

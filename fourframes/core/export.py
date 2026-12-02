@@ -1,4 +1,4 @@
-"""Exports: MP4 (H.264/H.265), GIF, lossless video, animated WebP and image sequences.
+"""Exports: MP4 (H.264/H.265), GIF, lossless video, animated WebP, animated JPEG XL and image sequences.
 
 Video and GIF encoding goes through FFmpeg. Frames are written to a temporary folder as
 PNG (16-bit when the source is 16-bit) and fed through FFmpeg's concat demuxer, which
@@ -24,8 +24,9 @@ FORMATS = {
     "mp4_h265": ("MP4 video (H.265 / HEVC)", ".mp4"),
     "gif": ("GIF (compatibility)", ".gif"),
     "webp": ("Animated WebP", ".webp"),
+    "jxl": ("Animated JPEG XL", ".jxl"),
     "mkv_ffv1": ("Lossless master (FFV1 / MKV)", ".mkv"),
-    "frames": ("Individual frames (PNG/TIFF/JPEG)", ""),
+    "frames": ("Individual frames (PNG/TIFF/JPEG/JPEG XL)", ""),
 }
 
 
@@ -41,7 +42,8 @@ class ExportSettings:
     gif_dither: str = "sierra2_4a"
     gif_palette: str = "global"  # "global" or "per-frame"
     gif_colors: int = 256
-    frame_format: str = "png"    # png | tiff | jpg
+    frame_format: str = "png"    # png | tiff | jpg | jxl
+    jxl_effort: int = 7          # JPEG XL encoder effort 1-9 (higher = smaller, slower)
     include_generated: bool = False  # frame export: also write interpolated frames (as a sequence)
     fill_map: bool = False       # colour reconstructed areas like the preview's fill map
 
@@ -96,8 +98,8 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def format_available(fmt: str) -> tuple[bool, str]:
-    if fmt in ("frames", "webp"):
-        return True, ""
+    if fmt in ("frames", "webp", "jxl"):
+        return True, ""  # JPEG XL: the encoder can be downloaded from the Export section
     if not ffmpeg_path():
         return False, "FFmpeg was not found. Install it or the 'imageio-ffmpeg' package."
     need = {"mp4_h264": "libx264", "mp4_h265": "libx265", "gif": "png", "mkv_ffv1": "ffv1"}.get(fmt)
@@ -234,11 +236,11 @@ def export_animation(frames_rgba: list[np.ndarray], timeline, path: str, s: Expo
     any_alpha = any(f[:, :, 3].min() < f[:, :, 3].max() for f in frames_rgba)
     for f in frames_rgba:
         f = _resize(f, s.max_width)
-        if fmt == "webp" and any_alpha and background is None:
+        if fmt in ("webp", "jxl") and any_alpha and background is None:
             f = to_uint8(f)  # keep transparency
         else:
             f = flatten(f, background if background is not None else (0, 0, 0))
-            if fmt in ("gif", "webp"):
+            if fmt in ("gif", "webp", "jxl"):
                 f = to_uint8(f)
         frames.append(np.ascontiguousarray(f))
     if progress:
@@ -247,6 +249,10 @@ def export_animation(frames_rgba: list[np.ndarray], timeline, path: str, s: Expo
         _export_gif(frames, timeline, path, s, loop_count, cancelled)
     elif fmt == "webp":
         _export_webp(frames, timeline, path, s, loop_count)
+    elif fmt == "jxl":
+        from .jxl import encode_animation
+        encode_animation([frames[i] for i, _ in timeline], [ms for _, ms in timeline], path, s.quality,
+                         s.lossless, loop_count, s.jxl_effort, cancelled)
     elif fmt in ("mp4_h264", "mp4_h265", "mkv_ffv1"):
         fps = _video_fps(timeline)
         if fmt == "mkv_ffv1":
@@ -289,6 +295,10 @@ def export_frames(frames_rgba: list[np.ndarray], folder: str, stem: str, s: Expo
         elif ext == ".jpg" or background is not None:
             f = flatten(f, background if background is not None else (0, 0, 0))
         p = os.path.join(folder, f"{stem}_{i + 1:02d}{ext}")
-        save_image(p, f, quality=int(np.clip(s.quality, 1, 100)))
+        if ext == ".jxl":
+            from .jxl import encode_still
+            encode_still(f, p, s.quality, s.lossless, s.jxl_effort)
+        else:
+            save_image(p, f, quality=int(np.clip(s.quality, 1, 100)))
         out.append(p)
     return out

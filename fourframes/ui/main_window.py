@@ -13,7 +13,8 @@ from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, Q
                                QCheckBox, QSpinBox, QDoubleSpinBox, QTabWidget, QScrollArea, QListWidget,
                                QListWidgetItem, QAbstractItemView, QFileDialog, QMessageBox, QProgressBar,
                                QSlider, QToolBar, QGridLayout, QDockWidget, QFormLayout, QButtonGroup,
-                               QRadioButton, QApplication, QStyle, QSizePolicy)
+                               QRadioButton, QApplication, QStyle, QSizePolicy, QDialog, QDialogButtonBox,
+                               QLineEdit)
 
 from ..core import alignment as al
 from ..core.alignment import METHODS, METHOD_LABELS, ManualAdjust
@@ -25,6 +26,7 @@ from ..core.importer import detect_split, DEFAULT_ORDER
 from ..core.project import Project, Session, apply_preset, make_preset
 from ..core.render import canvas_matrix, warp_rgba, flatten
 from ..core.reconstruction import DONOR_MODES, INPAINT, UNRESOLVED, fill_overlay, apply_overlay
+from ..core.jxl import jxl_available, install_jxl, can_install as jxl_can_install
 from ..core.interpolation import ENGINES, SAFEGUARDS, rife_available, install_rife, generated_keys
 from .widgets import ImageView, Section, SliderSpin, to_qimage, draw_dashed_rect
 from . import workers
@@ -135,6 +137,8 @@ class MainWindow(QMainWindow):
         self.act_redo = act("Redo", self.redo, QKeySequence.Redo, QStyle.SP_ArrowForward)
         self.act_export = act("Export…", self.export, "Ctrl+E", QStyle.SP_DriveFDIcon,
                               "Export the animation or frames using the Export settings")
+        self.act_export_many = act("Export several formats…", self.export_many, "Ctrl+Shift+E", None,
+                                   "Render once and write several formats into one folder")
         self.act_save_preset = act("Save settings as preset…", self.save_preset)
         self.act_load_preset = act("Load preset…", self.load_preset)
         self.act_reset = act("Reset all settings", self.reset_settings)
@@ -148,7 +152,7 @@ class MainWindow(QMainWindow):
 
         m = self.menuBar().addMenu("&File")
         for a in (self.act_open_scan, self.act_open_frames, self.act_open_project, None, self.act_save,
-                  self.act_save_as, None, self.act_export, None):
+                  self.act_save_as, None, self.act_export, self.act_export_many, None):
             m.addSeparator() if a is None else m.addAction(a)
         m.addAction(act("Quit", self.close, "Ctrl+Q"))
         m = self.menuBar().addMenu("&Edit")
@@ -743,7 +747,13 @@ class MainWindow(QMainWindow):
         self.gif_palette = combo({"global": "One palette for all frames", "per-frame": "Palette per frame"})
         self.gif_colors = QSpinBox()
         self.gif_colors.setRange(16, 256)
-        self.frame_format = combo({"png": "PNG (lossless, 16-bit)", "tiff": "TIFF (lossless, 16-bit)", "jpg": "JPEG"})
+        self.frame_format = combo({"png": "PNG (lossless, 16-bit)", "tiff": "TIFF (lossless, 16-bit)", "jpg": "JPEG",
+                                   "jxl": "JPEG XL (16-bit)"})
+        self.jxl_effort = QSpinBox()
+        self.jxl_effort.setRange(1, 9)
+        self.jxl_btn = QPushButton("Download JPEG XL encoder…")
+        self.jxl_btn.setToolTip("One-time download of the official libjxl tools (BSD licence) from GitHub")
+        self.jxl_btn.clicked.connect(self._install_jxl)
         self.export_fillmap = QCheckBox("Colour the fill map into the export")
         self.export_fillmap.setToolTip("Same as 'Show fill map' under the preview: green = borrowed, "
                                        "yellow = inpainted, red = empty. Needs reconstruction.")
@@ -761,6 +771,9 @@ class MainWindow(QMainWindow):
             "gif_palette": sec.add(row("Palette", self.gif_palette)),
             "gif_colors": sec.add(row("Colours", self.gif_colors)),
             "frame_format": sec.add(row("Image format", self.frame_format)),
+            "jxl_effort": sec.add(row("JPEG XL effort", self.jxl_effort,
+                                      "1 = fastest, 9 = smallest files. 7 is a good balance.")),
+            "jxl_btn": sec.add(self.jxl_btn),
             "fill_map": sec.add(self.export_fillmap),
             "loop_count": sec.add(row("Loops", self.loop_count)),
             "video_repeats": sec.add(row("Repeat cycle", self.video_repeats,
@@ -770,7 +783,7 @@ class MainWindow(QMainWindow):
             w.valueChanged.connect(lambda _: self._export_changed())
         for w in (self.preset, self.chroma, self.gif_dither, self.gif_palette, self.frame_format):
             w.currentIndexChanged.connect(lambda _: self._export_changed())
-        for w in (self.max_width, self.gif_colors, self.loop_count, self.video_repeats):
+        for w in (self.max_width, self.gif_colors, self.loop_count, self.video_repeats, self.jxl_effort):
             w.setKeyboardTracking(False)
             w.valueChanged.connect(lambda _: self._export_changed())
         self.lossless.toggled.connect(lambda _: self._export_changed())
@@ -778,6 +791,9 @@ class MainWindow(QMainWindow):
         self.export_btn.setStyleSheet("font-weight:600; padding:6px;")
         self.export_btn.clicked.connect(self.export)
         sec.add(self.export_btn)
+        self.export_many_btn = QPushButton("Export several formats…")
+        self.export_many_btn.clicked.connect(self.export_many)
+        sec.add(self.export_many_btn)
 
     # ================================================================== project <-> UI
     def sync_ui_from_project(self):
@@ -859,6 +875,7 @@ class MainWindow(QMainWindow):
             set_combo(self.gif_palette, e.gif_palette)
             self.gif_colors.setValue(int(e.gif_colors))
             set_combo(self.frame_format, e.frame_format)
+            self.jxl_effort.setValue(int(e.jxl_effort))
             self.show_fillmap.setChecked(e.fill_map)
             self.export_fillmap.setChecked(e.fill_map)
             self.loop_count.setValue(int(pb.loop_count))
@@ -906,12 +923,15 @@ class MainWindow(QMainWindow):
         self.rife_btn.setText("Download RIFE…")
         fmt = self.fmt.currentData()
         video = fmt in ("mp4_h264", "mp4_h265")
+        jxl = fmt == "jxl" or (fmt == "frames" and self.frame_format.currentData() == "jxl")
         show = {
             "crf": video and not self.lossless.isChecked(), "preset": video, "chroma": video and not self.lossless.isChecked(),
-            "lossless": video or fmt == "webp",
-            "quality": (fmt == "webp" and not self.lossless.isChecked()) or (fmt == "frames" and self.frame_format.currentData() == "jpg"),
+            "lossless": video or fmt == "webp" or jxl,
+            "quality": ((fmt == "webp" or jxl) and not self.lossless.isChecked())
+                       or (fmt == "frames" and self.frame_format.currentData() == "jpg"),
+            "jxl_effort": jxl, "jxl_btn": jxl and not jxl_available() and jxl_can_install(),
             "max_width": True, "gif_dither": fmt == "gif", "gif_palette": fmt == "gif", "gif_colors": fmt == "gif",
-            "frame_format": fmt == "frames", "fill_map": self.recon_enabled.isChecked(), "loop_count": fmt in ("gif", "webp"),
+            "frame_format": fmt == "frames", "fill_map": self.recon_enabled.isChecked(), "loop_count": fmt in ("gif", "webp", "jxl"),
             "video_repeats": video or fmt == "mkv_ffv1",
         }
         for k, w in self.export_rows.items():
@@ -919,9 +939,10 @@ class MainWindow(QMainWindow):
 
     def _update_enabled(self):
         has = self.session.has_sources
-        for a in (self.act_save, self.act_save_as, self.act_export, self.act_save_preset):
+        for a in (self.act_save, self.act_save_as, self.act_export, self.act_export_many, self.act_save_preset):
             a.setEnabled(has)
         self.export_btn.setEnabled(has)
+        self.export_many_btn.setEnabled(has)
         self.sec_split.setEnabled(self.session.scan is not None)
         self.act_undo.setEnabled(self._undo_pos > 0)
         self.act_redo.setEnabled(self._undo_pos < len(self._undo) - 1)
@@ -1083,6 +1104,37 @@ class MainWindow(QMainWindow):
         self._show_progress("Downloading RIFE…")
         workers.start(job)
 
+    def _install_jxl(self):
+        if QMessageBox.question(
+                self, "Download JPEG XL encoder",
+                "This downloads the official libjxl tools from GitHub (about 50 MB, BSD licence) and keeps only "
+                "the encoder and decoder (about 10 MB) in your user folder.\n\nDownload now?") != QMessageBox.Yes:
+            return False
+        job = workers.Job(install_jxl)
+        job.signals.progress.connect(self._job_progress)
+        job.signals.finished.connect(lambda res, j=job: (self._job_ended(j), self._update_visibility(),
+                                                         self.statusBar().showMessage(
+                                                             "JPEG XL encoder installed.", 6000)))
+        job.signals.failed.connect(lambda msg, j=job: self._job_failed("JPEG XL download failed", msg, j))
+        job.signals.cancelled.connect(lambda j=job: self._job_ended(j))
+        self._export_job = job  # shares the progress bar / cancel button
+        self._show_progress("Downloading the JPEG XL encoder…")
+        workers.start(job)
+        return True
+
+    def _needs_jxl(self, formats) -> bool:
+        """True (and offers the download) when a JPEG XL export can't run yet."""
+        e = self.session.project.export
+        want = any(f == "jxl" or (f == "frames" and e.frame_format == "jxl") for f in formats)
+        if not want or jxl_available():
+            return False
+        if jxl_can_install():
+            if self._install_jxl():
+                self.statusBar().showMessage("Export again once the download has finished.", 8000)
+        else:
+            self.error("JPEG XL needs libjxl's 'cjxl' tool on your PATH.")
+        return True
+
     def _manual_from_auto(self):
         if not self.session.has_sources:
             return
@@ -1124,6 +1176,7 @@ class MainWindow(QMainWindow):
         e.gif_palette = self.gif_palette.currentData()
         e.gif_colors = self.gif_colors.value()
         e.frame_format = self.frame_format.currentData()
+        e.jxl_effort = self.jxl_effort.value()
         pb = self.session.project.playback
         pb.loop_count = self.loop_count.value()
         pb.video_repeats = self.video_repeats.value()
@@ -2097,6 +2150,8 @@ class MainWindow(QMainWindow):
         if not ok:
             self.error(why)
             return
+        if self._needs_jxl([e.format]):
+            return
         base = Path(s.project.scan_path or s.project.frame_paths[0])
         if e.format == "frames":
             folder = QFileDialog.getExistingDirectory(self, "Choose a folder for the frames", str(base.parent))
@@ -2126,6 +2181,93 @@ class MainWindow(QMainWindow):
         self._export_job = job
         self._show_progress("Exporting at full resolution…")
         workers.start(job)
+
+    def export_many(self):
+        s = self.session
+        if not s.has_sources:
+            return
+        if self._export_job is not None:
+            self.error("An export is already running.")
+            return
+        base = Path(s.project.scan_path or s.project.frame_paths[0])
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Export several formats")
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel("The frames are rendered once, then written in each format you tick. "
+                             "Each format uses its settings from the Export section."))
+        checks = {}
+        chosen = QSettings().value("export_many", ["mp4_h264", "gif"]) or []
+        chosen = {chosen} if isinstance(chosen, str) else set(chosen)
+        for k, (label, _) in FORMATS.items():
+            ok, why = format_available(k)
+            if k == "frames":
+                label = f"{label}: {self.frame_format.currentText()}"
+            cb = QCheckBox(label if ok else f"{label} (unavailable)")
+            cb.setEnabled(ok)
+            cb.setToolTip(why)
+            cb.setChecked(ok and k in chosen)
+            checks[k] = cb
+            lay.addWidget(cb)
+        folder = QLineEdit(str(QSettings().value("export_many_dir", str(base.parent))))
+        browse = QPushButton("Browse…")
+        browse.clicked.connect(lambda: folder.setText(
+            QFileDialog.getExistingDirectory(dlg, "Output folder", folder.text()) or folder.text()))
+        name = QLineEdit(base.stem + "_animated")
+        g = QGridLayout()
+        g.addWidget(QLabel("Folder"), 0, 0)
+        g.addWidget(folder, 0, 1)
+        g.addWidget(browse, 0, 2)
+        g.addWidget(QLabel("Name"), 1, 0)
+        g.addWidget(name, 1, 1, 1, 2)
+        lay.addLayout(g)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("Export")
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        formats = [k for k, cb in checks.items() if cb.isChecked()]
+        if not formats:
+            return
+        QSettings().setValue("export_many", formats)
+        QSettings().setValue("export_many_dir", folder.text())
+        if self._needs_jxl(formats):
+            return
+        out_dir = Path(folder.text())
+        stem = name.text().strip() or base.stem
+        jobs, used = [], set()
+        for k in formats:
+            ext = FORMATS[k][1]
+            if k == "frames":
+                target = str(out_dir / f"{stem}_frames")
+            else:
+                target = str(out_dir / f"{stem}{ext}")
+                if target in used:  # H.264 and H.265 are both .mp4
+                    target = str(out_dir / f"{stem}_{k.split('_')[-1]}{ext}")
+            used.add(target)
+            jobs.append((k, target))
+        from ..core.project import export_many
+
+        def run(progress, cancelled):
+            return export_many(s, jobs, progress, cancelled)
+
+        job = workers.Job(run)
+        job.signals.progress.connect(self._job_progress)
+        job.signals.finished.connect(lambda res, j=job: self._export_many_done(res, j, str(out_dir)))
+        job.signals.failed.connect(lambda msg, j=job: self._job_failed("Export failed", msg, j))
+        job.signals.cancelled.connect(lambda j=job: (self._job_ended(j), self.statusBar().showMessage("Export cancelled", 4000)))
+        self._export_job = job
+        self._show_progress(f"Exporting {len(jobs)} formats…")
+        workers.start(job)
+
+    def _export_many_done(self, res, job, folder):
+        self._job_ended(job)
+        failed = [(FORMATS[f][0], err) for f, _, err in res if err]
+        done = len(res) - len(failed)
+        self.statusBar().showMessage(f"Exported {done} of {len(res)} formats to {folder}", 10000)
+        if failed:
+            self.error("Some formats failed:\n\n" + "\n".join(f"{n}: {e}" for n, e in failed))
 
     def _export_done(self, res, job):
         self._job_ended(job)

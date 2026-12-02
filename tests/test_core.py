@@ -505,3 +505,60 @@ def test_export_with_fill_map_colours(tmp_path):
     assert len(plain) == len(tinted) > 4
     diff = [np.abs(a.astype(int) - b.astype(int)).mean() for a, b in zip(plain, tinted)]
     assert max(diff[1:]) > 1 and diff[0] < max(diff)  # frame 1 is the reference: the least filled
+
+
+# ----------------------------------------------------------------------------- JPEG XL / export many
+
+from fourframes.core import jxl as jxlmod
+
+needs_cjxl = pytest.mark.skipif(not jxlmod.jxl_available(), reason="cjxl not installed")
+
+
+def _jxlinfo(path):
+    import shutil
+    exe = shutil.which("jxlinfo")
+    if not exe:
+        pytest.skip("jxlinfo not installed")
+    return subprocess.run([exe, "-v", str(path)], capture_output=True, text=True).stdout
+
+
+@needs_cjxl
+def test_animated_jxl_timing(tmp_path):
+    frames = [np.dstack([np.full((60, 80, 3), 40 * i, np.uint8), np.full((60, 80), 255, np.uint8)])
+              for i in range(4)]
+    tl = [(0, 100), (1, 250), (2, 75), (3, 400), (2, 75)]
+    p = export_animation(frames, tl, str(tmp_path / "a.jxl"), ExportSettings(format="jxl", quality=90),
+                         loop_count=0)
+    info = _jxlinfo(p)
+    assert "animation" in info
+    durs = [float(x) for x in __import__("re").findall(r"duration: ([\d.]+) ms", info)]
+    assert durs == [100, 250, 75, 400, 75]
+
+
+@needs_cjxl
+def test_jxl_frames_keep_16bit(tmp_path):
+    f = np.dstack([np.tile(np.linspace(0, 65535, 64, dtype=np.uint16), (48, 1))] * 3 +
+                  [np.full((48, 64), 65535, np.uint16)])
+    paths = export_frames([f], str(tmp_path), "x", ExportSettings(frame_format="jxl", lossless=True))
+    assert paths[0].endswith(".jxl")
+    assert "16-bit" in _jxlinfo(paths[0])
+
+
+def test_export_many_renders_once_and_reports_failures(tmp_path, monkeypatch):
+    from fourframes.core import project as pj
+    base = scene(seed=24)
+    s = Session()
+    s.files = {str(i + 1): base for i in range(4)}
+    s.project.source_mode = "separate"
+    s.project.split.order = ["1", "2", "3", "4"]
+    calls = []
+    real = Session.render_full
+    monkeypatch.setattr(Session, "render_full", lambda self, *a, **k: (calls.append(1), real(self, *a, **k))[1])
+    jobs = [("gif", str(tmp_path / "a.gif")), ("webp", str(tmp_path / "a.webp")),
+            ("frames", str(tmp_path / "fr")), ("bogus", str(tmp_path / "a.x"))]
+    res = pj.export_many(s, jobs)
+    assert len(calls) == 1
+    assert [r[0] for r in res] == ["gif", "webp", "frames", "bogus"]
+    assert all(err is None for _, _, err in res[:3]) and res[3][2]
+    assert Path(tmp_path / "a.gif").exists() and Path(tmp_path / "a.webp").exists()
+    assert len(list((tmp_path / "fr").glob("*.png"))) == 4

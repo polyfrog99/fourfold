@@ -418,9 +418,8 @@ class Session:
                                    cancelled=cancelled, rife_dir=default_rife_dir())
 
 
-def export_project(session: "Session", target: str, stem: str = "frame", progress=None, cancelled=None):
-    """Render at full resolution and export with the project's settings. Runs on a worker thread,
-    so it works on a snapshot of the project."""
+def _render_for_export(session: "Session", progress=None, cancelled=None):
+    """Full-resolution frames and sequence for export, on a snapshot of the project."""
     import copy
     project = copy.deepcopy(session.project)
     sess = Session(project)
@@ -430,20 +429,66 @@ def export_project(session: "Session", target: str, stem: str = "frame", progres
         return (lambda v: progress(a + v * (b - a))) if progress else None
 
     interp = project.interpolation.enabled and project.interpolation.factor > 1
-    frames = sess.render_full(progress=prog(0.0, 0.4 if interp else 0.5), cancelled=cancelled)
-    images, tl = sess.sequence(frames, progress=prog(0.4, 0.7), cancelled=cancelled) if interp \
+    frames = sess.render_full(progress=prog(0.0, 0.6 if interp else 1.0), cancelled=cancelled)
+    images, tl = sess.sequence(frames, progress=prog(0.6, 1.0), cancelled=cancelled) if interp \
         else (frames, sess.timeline())
     if project.export.fill_map and project.recon.enabled and sess.last_fill is not None:
         keys = generated_keys(sess.timeline(), project.interpolation.factor, True) if interp else []
         images = tint_sequence(images, sess.last_fill[0], keys)
         frames = images[:4]
+    return sess, frames, images, tl, interp
+
+
+def _write_export(sess: "Session", frames, images, tl, interp, settings: ExportSettings, target: str,
+                  stem: str = "frame", progress=None, cancelled=None):
+    project = sess.project
     bg = sess.background()
-    if project.export.format == "frames":
-        if interp and project.export.include_generated:
+    if settings.format == "frames":
+        if interp and settings.include_generated:
             # every image in playback order (one loop), so the folder can be used as an image sequence
-            return export_frames([images[i] for i, _ in tl], target, stem, project.export, bg)
-        return export_frames(frames, target, stem, project.export, bg)
-    return export_animation(images, tl, target, project.export, bg,
+            return export_frames([images[i] for i, _ in tl], target, stem, settings, bg)
+        return export_frames(frames, target, stem, settings, bg)
+    return export_animation(images, tl, target, settings, bg,
                             loop_count=project.playback.loop_count,
                             video_repeats=project.playback.video_repeats,
-                            progress=prog(0.7 if interp else 0.5, 1.0), cancelled=cancelled)
+                            progress=progress, cancelled=cancelled)
+
+
+def export_project(session: "Session", target: str, stem: str = "frame", progress=None, cancelled=None):
+    """Render at full resolution and export with the project's settings. Runs on a worker thread,
+    so it works on a snapshot of the project."""
+    split = 0.5
+    sub = (lambda a, b: (lambda v: progress(a + v * (b - a)))) if progress else (lambda a, b: None)
+    sess, frames, images, tl, interp = _render_for_export(session, sub(0.0, split), cancelled)
+    return _write_export(sess, frames, images, tl, interp, sess.project.export, target, stem,
+                         sub(split, 1.0), cancelled)
+
+
+def export_many(session: "Session", jobs, progress=None, cancelled=None):
+    """Render once, then write several formats. ``jobs`` = [(format, target)], where target is a
+    file path, or a folder for "frames". Other settings come from the project's export settings.
+    Returns [(format, result or None, error message or None)]: one failure doesn't stop the rest."""
+    import copy
+    n = len(jobs)
+    split = 0.4
+    sub = (lambda a, b: (lambda v: progress(a + v * (b - a)))) if progress else (lambda a, b: None)
+    sess, frames, images, tl, interp = _render_for_export(session, sub(0.0, split), cancelled)
+    stem = Path(jobs[0][1]).stem if jobs else "frame"
+    out = []
+    for k, (fmt, target) in enumerate(jobs):
+        if cancelled and cancelled():
+            raise InterruptedError("Cancelled")
+        st = copy.deepcopy(sess.project.export)
+        st.format = fmt
+        a = split + (1 - split) * k / n
+        b = split + (1 - split) * (k + 1) / n
+        try:
+            res = _write_export(sess, frames, images, tl, interp, st, target, stem, sub(a, b), cancelled)
+            out.append((fmt, res, None))
+        except InterruptedError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - reported per format
+            out.append((fmt, None, str(exc)))
+    if progress:
+        progress(1.0)
+    return out

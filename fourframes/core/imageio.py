@@ -131,6 +131,10 @@ def save_image(path: str | os.PathLike, img: np.ndarray, quality: int = 95) -> N
 
 
 def _save_jxl(path: str, img: np.ndarray, quality: int) -> None:
+    from .jxl import jxl_available, encode_still
+    if jxl_available():
+        encode_still(img, path, quality, lossless=quality >= 100)
+        return
     try:
         import pillow_jxl  # noqa: F401
     except Exception as exc:
