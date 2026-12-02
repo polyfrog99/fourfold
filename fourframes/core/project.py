@@ -1,0 +1,342 @@
+"""Project state (serialisable settings) and the processing session that applies it.
+
+Everything the user can change lives in ``Project`` and is saved as JSON. Source images
+are never modified; the session keeps them in memory read-only and derives everything else.
+"""
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+from . import alignment as al
+from .alignment import AlignSettings, ManualAdjust, AlignResult
+from .animation import PlaybackSettings, timeline
+from .canvas import CropSettings, compute_crop, coverage
+from .export import ExportSettings
+from .imageio import load_image, downscale
+from .importer import SplitSettings, split_grid, detect_split, quadrant_rects
+from .render import canvas_matrix, warp_rgba, exposure_gains
+
+PROJECT_VERSION = 1
+BACKGROUNDS = {"black": (0, 0, 0), "white": (1, 1, 1), "grey": (0.5, 0.5, 0.5)}
+
+
+@dataclass
+class Project:
+    source_mode: str = "grid"            # "grid" (one 2x2 scan) or "separate" (four files)
+    scan_path: str = ""
+    frame_paths: list = field(default_factory=list)
+    split: SplitSettings = field(default_factory=SplitSettings)
+    align: AlignSettings = field(default_factory=AlignSettings)
+    manual: dict = field(default_factory=dict)   # source id -> ManualAdjust
+    match_exposure: bool = False
+    crop: CropSettings = field(default_factory=CropSettings)
+    playback: PlaybackSettings = field(default_factory=PlaybackSettings)
+    export: ExportSettings = field(default_factory=ExportSettings)
+    interp: str = "lanczos"
+    cached_alignment: dict = field(default_factory=dict)  # saved so reopening a project is instant
+
+    # ---- serialisation
+    def to_dict(self) -> dict:
+        return {
+            "version": PROJECT_VERSION,
+            "source_mode": self.source_mode,
+            "scan_path": self.scan_path,
+            "frame_paths": list(self.frame_paths),
+            "split": self.split.to_dict(),
+            "align": self.align.to_dict(),
+            "manual": {k: v.to_dict() for k, v in self.manual.items()},
+            "match_exposure": self.match_exposure,
+            "crop": self.crop.to_dict(),
+            "playback": self.playback.to_dict(),
+            "export": self.export.to_dict(),
+            "interp": self.interp,
+            "cached_alignment": self.cached_alignment,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Project":
+        p = cls()
+        p.source_mode = d.get("source_mode", "grid")
+        p.scan_path = d.get("scan_path", "")
+        p.frame_paths = list(d.get("frame_paths", []))
+        p.split = SplitSettings.from_dict(d.get("split"))
+        p.align = AlignSettings.from_dict(d.get("align"))
+        p.manual = {k: ManualAdjust.from_dict(v) for k, v in (d.get("manual") or {}).items()}
+        p.match_exposure = bool(d.get("match_exposure", False))
+        p.crop = CropSettings.from_dict(d.get("crop"))
+        p.playback = PlaybackSettings.from_dict(d.get("playback"))
+        p.export = ExportSettings.from_dict(d.get("export"))
+        p.interp = d.get("interp", "lanczos")
+        p.cached_alignment = d.get("cached_alignment") or {}
+        return p
+
+    def settings_only(self) -> dict:
+        """State used for undo/redo and presets (no cache)."""
+        d = self.to_dict()
+        d.pop("cached_alignment", None)
+        return d
+
+    def save(self, path: str):
+        d = self.to_dict()
+        base = Path(path).parent
+        # store source paths relative to the project file when possible, so folders can move
+        def rel(p):
+            try:
+                return os.path.relpath(p, base)
+            except ValueError:
+                return p
+        d["scan_path"] = rel(self.scan_path) if self.scan_path else ""
+        d["frame_paths"] = [rel(p) for p in self.frame_paths]
+        Path(path).write_text(json.dumps(d, indent=2), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: str) -> "Project":
+        d = json.loads(Path(path).read_text(encoding="utf-8"))
+        base = Path(path).parent
+        def absol(p):
+            return str((base / p).resolve()) if p and not os.path.isabs(p) else p
+        d["scan_path"] = absol(d.get("scan_path", ""))
+        d["frame_paths"] = [absol(p) for p in d.get("frame_paths", [])]
+        return cls.from_dict(d)
+
+    def source_ids(self) -> list[str]:
+        """Frame identities in playback order (quadrant names, or file numbers)."""
+        return list(self.split.order)
+
+    def adjust_for(self, sid: str) -> ManualAdjust:
+        return self.manual.setdefault(sid, ManualAdjust())
+
+
+def apply_preset(project: Project, preset: dict):
+    """Apply a preset (processing settings only; sources and manual tweaks are kept)."""
+    for key in ("align", "crop", "playback", "export"):
+        if key in preset:
+            cls = type(getattr(project, key))
+            current = getattr(project, key).to_dict()
+            current.update({k: v for k, v in preset[key].items() if k not in ("reference", "anchor", "manual")})
+            setattr(project, key, cls.from_dict(current))
+    if "match_exposure" in preset:
+        project.match_exposure = bool(preset["match_exposure"])
+    if "interp" in preset:
+        project.interp = preset["interp"]
+
+
+def make_preset(project: Project) -> dict:
+    d = project.settings_only()
+    return {k: d[k] for k in ("align", "crop", "playback", "export", "match_exposure", "interp")}
+
+
+class Session:
+    """Holds decoded images and derived results for one project."""
+
+    PREVIEW_SIZE = 1600
+
+    def __init__(self, project: Project | None = None):
+        self.project = project or Project()
+        self.scan: np.ndarray | None = None
+        self.files: dict[str, np.ndarray] = {}     # separate mode: id -> image
+        self._preview_cache: dict = {}
+        self._align_results: dict = {}             # key -> list[AlignResult]
+        self._gain_cache: dict = {}
+
+    # ---------------------------------------------------------------- loading
+    def load_scan(self, path: str, detect: bool = True):
+        img = load_image(path)
+        self.project.source_mode = "grid"
+        self.project.scan_path = str(path)
+        self.project.frame_paths = []
+        self.scan = img
+        self.files = {}
+        if detect:
+            self.project.split = detect_split(img)
+        self.project.manual = {}
+        self.invalidate()
+
+    def load_frames(self, paths: list[str]):
+        if len(paths) != 4:
+            raise ValueError("Please choose exactly four images (one per exposure).")
+        imgs = [load_image(p) for p in paths]
+        self.project.source_mode = "separate"
+        self.project.scan_path = ""
+        self.project.frame_paths = [str(p) for p in paths]
+        self.scan = None
+        self.files = {str(i + 1): im for i, im in enumerate(imgs)}
+        self.project.split.order = ["1", "2", "3", "4"]
+        self.project.manual = {}
+        self.invalidate()
+
+    def reload_sources(self):
+        """Load images referenced by the project (after opening a saved project)."""
+        p = self.project
+        if p.source_mode == "grid":
+            self.scan = load_image(p.scan_path)
+            self.files = {}
+        else:
+            self.files = {str(i + 1): load_image(f) for i, f in enumerate(p.frame_paths)}
+            self.scan = None
+        self.invalidate()
+        for key, val in (p.cached_alignment or {}).items():
+            try:
+                self._align_results[key] = [AlignResult.from_dict(r) for r in val]
+            except Exception:
+                pass
+
+    @property
+    def has_sources(self) -> bool:
+        return self.scan is not None or len(self.files) == 4
+
+    def invalidate(self):
+        self._preview_cache.clear()
+        self._gain_cache.clear()
+
+    # ---------------------------------------------------------------- frames
+    def frames(self) -> list[np.ndarray]:
+        """Full-resolution frames in playback order (views; never modified)."""
+        if self.scan is not None:
+            return split_grid(self.scan, self.project.split)
+        return [self.files[i] for i in self.project.split.order]
+
+    def frame_sizes(self) -> list[tuple[int, int]]:
+        return [(f.shape[1], f.shape[0]) for f in self.frames()]
+
+    def ref_index(self) -> int:
+        return int(np.clip(self.project.align.reference, 0, 3))
+
+    def ref_size(self) -> tuple[int, int]:
+        return self.frame_sizes()[self.ref_index()]
+
+    def quadrant_rects(self):
+        return quadrant_rects(self.scan.shape, self.project.split) if self.scan is not None else None
+
+    def preview_frames(self) -> tuple[list[np.ndarray], list[float]]:
+        """Downscaled frames for interactive preview, cached per split/order."""
+        key = ("pv", tuple(sorted(self.project.split.to_dict().items(), key=lambda kv: kv[0]).__repr__()))
+        if key not in self._preview_cache:
+            out, scales = [], []
+            for f in self.frames():
+                small, s = downscale(f, self.PREVIEW_SIZE)
+                out.append(np.ascontiguousarray(small))
+                scales.append(small.shape[1] / f.shape[1])
+            self._preview_cache.clear()
+            self._preview_cache[key] = (out, scales)
+        return self._preview_cache[key]
+
+    # ---------------------------------------------------------------- alignment
+    def _align_key(self) -> str:
+        p = self.project
+        src = p.scan_path if p.source_mode == "grid" else "|".join(p.frame_paths)
+        split = p.split.to_dict() if p.source_mode == "grid" else {"order": p.split.order}
+        return repr((src, sorted(split.items()), p.align.key()))
+
+    def alignment_ready(self) -> bool:
+        return not self.project.align.enabled or self._align_key() in self._align_results
+
+    def alignment_inputs(self):
+        """Snapshot for running alignment on a worker thread while the UI keeps changing settings."""
+        import copy
+        return self._align_key(), list(self.frames()), copy.deepcopy(self.project.align)
+
+    def store_alignment(self, key, results):
+        self._align_results[key] = results
+        self.project.cached_alignment = {key: [r.to_dict() for r in results]}
+        self._gain_cache.clear()
+
+    def run_alignment(self, progress=None, cancelled=None) -> list[AlignResult]:
+        key, frames, settings = self.alignment_inputs()
+        if key not in self._align_results:
+            self.store_alignment(key, al.estimate_all(frames, settings, progress, cancelled))
+        return self._align_results[key]
+
+    def align_results(self) -> list[AlignResult] | None:
+        return self._align_results.get(self._align_key())
+
+    def matrices(self) -> list[np.ndarray]:
+        """Final transforms (auto estimate constrained by limits/strength, plus manual adjustment)."""
+        p = self.project
+        res = self.align_results() if p.align.enabled else None
+        ref_size = self.ref_size()
+        out = []
+        for i, sid in enumerate(p.source_ids()):
+            adj = p.manual.get(sid, ManualAdjust())
+            if res is None:
+                raw, method = np.eye(3), p.align.method
+                base = np.eye(3)
+            else:
+                raw, method = res[i].matrix, p.align.method
+                base = al.constrain(raw, ref_size, method, p.align)
+            if i == self.ref_index():
+                base = np.eye(3)
+            out.append(al.manual_matrix(adj, ref_size) @ base)
+        return out
+
+    def gains(self, mats) -> list[np.ndarray]:
+        if not self.project.match_exposure:
+            return [np.ones(3)] * 4
+        key = tuple(np.round(np.concatenate([m.ravel() for m in mats]), 3))
+        if key not in self._gain_cache:
+            frames, _ = self.preview_frames()
+            r = self.ref_index()
+            ps = [f.shape[1] / full[0] for f, full in zip(frames, self.frame_sizes())]
+            gs = []
+            for i, (f, M) in enumerate(zip(frames, mats)):
+                if i == r:
+                    gs.append(np.ones(3))
+                    continue
+                Mp = np.diag([ps[r], ps[r], 1]) @ M @ np.diag([1 / ps[i], 1 / ps[i], 1])
+                gs.append(exposure_gains(frames[r], f, Mp))
+            self._gain_cache = {key: gs}
+        return self._gain_cache[key]
+
+    # ---------------------------------------------------------------- canvas
+    def crop_rect(self, mats=None) -> tuple[int, int, int, int]:
+        mats = mats if mats is not None else self.matrices()
+        return compute_crop(self.frame_sizes(), mats, self.ref_size(), self.project.crop)
+
+    def coverage(self, mats=None, rect=None) -> float:
+        mats = mats if mats is not None else self.matrices()
+        rect = rect or self.crop_rect(mats)
+        return coverage(self.frame_sizes(), mats, self.ref_size(), rect)
+
+    def background(self):
+        return BACKGROUNDS.get(self.project.crop.background, (0, 0, 0))
+
+    # ---------------------------------------------------------------- rendering
+    def render_preview(self, max_side: int = 1200, rect=None) -> tuple[list[np.ndarray], tuple, float]:
+        """Processed frames at preview size (RGBA). Uses the same transforms as the export."""
+        mats = self.matrices()
+        rect = rect or self.crop_rect(mats)
+        frames, scales = self.preview_frames()
+        w, h = rect[2] - rect[0], rect[3] - rect[1]
+        out_scale = min(1.0, max_side / max(w, h))
+        size = (max(1, round(w * out_scale)), max(1, round(h * out_scale)))
+        gains = self.gains(mats)
+        out = []
+        for f, s, M, g in zip(frames, scales, mats, gains):
+            Mc = canvas_matrix(M, rect, out_scale, s)
+            out.append(warp_rgba(f, Mc, size, "linear", g))
+        return out, rect, out_scale
+
+    def render_full(self, progress=None, cancelled=None) -> list[np.ndarray]:
+        """Processed frames at full resolution, in playback order (RGBA, source bit depth)."""
+        if self.project.align.enabled and not self.alignment_ready():
+            self.run_alignment(cancelled=cancelled)
+        mats = self.matrices()
+        rect = self.crop_rect(mats)
+        size = (rect[2] - rect[0], rect[3] - rect[1])
+        gains = self.gains(mats)
+        out = []
+        for i, (f, M, g) in enumerate(zip(self.frames(), mats, gains)):
+            if cancelled and cancelled():
+                raise InterruptedError("Cancelled")
+            out.append(warp_rgba(f, canvas_matrix(M, rect), size, self.project.interp, g))
+            if progress:
+                progress((i + 1) / 4)
+        return out
+
+    def timeline(self):
+        return timeline(4, self.project.playback)

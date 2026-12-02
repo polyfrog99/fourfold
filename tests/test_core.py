@@ -1,0 +1,283 @@
+import math
+import subprocess
+
+import cv2
+import numpy as np
+import pytest
+from PIL import Image
+
+from fourframes.core import alignment as al
+from fourframes.core.alignment import AlignSettings, Params, compose, decompose, constrain
+from fourframes.core.animation import PlaybackSettings, sequence, timeline
+from fourframes.core.canvas import CropSettings, compute_crop, coverage
+from fourframes.core.export import ExportSettings, export_animation, export_frames, ffmpeg_path, format_available
+from fourframes.core.imageio import load_image, save_image
+from fourframes.core.importer import SplitSettings, detect_split, split_grid
+from fourframes.core.project import Project, Session
+
+
+def scene(w=900, h=600, seed=1):
+    """Synthetic photo-like texture: smooth gradients + random shapes (plenty of features)."""
+    rng = np.random.default_rng(seed)
+    img = np.zeros((h, w, 3), np.uint8)
+    img[:] = np.linspace(40, 200, w, dtype=np.uint8)[None, :, None]
+    for _ in range(260):
+        c = tuple(int(v) for v in rng.integers(0, 255, 3))
+        x, y = int(rng.integers(0, w)), int(rng.integers(0, h))
+        if rng.random() < 0.5:
+            cv2.circle(img, (x, y), int(rng.integers(4, 30)), c, -1)
+        else:
+            cv2.rectangle(img, (x, y), (x + int(rng.integers(5, 50)), y + int(rng.integers(5, 50))), c, -1)
+    noise = rng.normal(0, 6, img.shape)
+    return np.clip(img + noise, 0, 255).astype(np.uint8)
+
+
+def warp(img, H, size=None):
+    h, w = img.shape[:2]
+    size = size or (w, h)
+    return cv2.warpPerspective(img, np.linalg.inv(H), size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+
+
+# ------------------------------------------------------------------------- image io
+
+def test_16bit_roundtrip(tmp_path):
+    img = (np.random.default_rng(0).random((40, 50, 3)) * 65535).astype(np.uint16)
+    for ext in (".png", ".tif"):
+        p = tmp_path / f"a{ext}"
+        save_image(p, img)
+        back = load_image(p)
+        assert back.dtype == np.uint16
+        assert np.array_equal(back, img)
+
+
+def test_exif_orientation(tmp_path):
+    arr = np.zeros((20, 40, 3), np.uint8)
+    arr[:, :10] = 255  # white band on the left
+    im = Image.fromarray(arr)
+    exif = Image.Exif()
+    exif[0x0112] = 6  # rotate 90 CW when displayed
+    p = tmp_path / "o.jpg"
+    im.save(p, exif=exif, quality=95)
+    out = load_image(p)
+    assert out.shape[:2] == (40, 20)
+    assert out[:10, :, 0].mean() > 200  # left band is now at the top
+
+
+def test_unicode_path(tmp_path):
+    p = tmp_path / "héllo ñ.png"
+    save_image(p, np.full((8, 8, 3), 7, np.uint8))
+    assert load_image(p)[0, 0, 0] == 7
+
+
+# ------------------------------------------------------------------------- splitting
+
+def make_grid(gutter=0, off_x=0, off_y=0):
+    frames = [scene(400, 300, seed=i) for i in range(4)]
+    W, H = 800 + 2 * gutter, 600 + 2 * gutter
+    img = np.full((H, W, 3), 20, np.uint8)
+    xs = [0, 400 + 2 * gutter]
+    ys = [0, 300 + 2 * gutter]
+    tl, tr, bl, br = frames
+    img[ys[0]:ys[0] + 300, xs[0]:xs[0] + 400] = tl
+    img[ys[0]:ys[0] + 300, xs[1]:xs[1] + 400] = tr
+    img[ys[1]:ys[1] + 300, xs[0]:xs[0] + 400] = bl
+    img[ys[1]:ys[1] + 300, xs[1]:xs[1] + 400] = br
+    return img, frames
+
+
+def test_split_detects_gutter():
+    img, frames = make_grid(gutter=12)
+    s = detect_split(img)
+    assert abs(s.split_x * img.shape[1] - img.shape[1] / 2) < 3
+    assert abs(s.split_y * img.shape[0] - img.shape[0] / 2) < 3
+    assert s.gutter_x * img.shape[1] > 6
+    out = split_grid(img, s)
+    # default order TL, BL, BR, TR
+    tl = out[0]
+    assert abs(tl.shape[1] - 400) <= 3 and abs(tl.shape[0] - 300) <= 3
+
+
+def test_split_order_and_views():
+    img, frames = make_grid()
+    s = SplitSettings(order=["TL", "BL", "BR", "TR"])
+    out = split_grid(img, s)
+    assert np.array_equal(out[0], frames[0]) and np.array_equal(out[1], frames[2])
+    assert np.array_equal(out[2], frames[3]) and np.array_equal(out[3], frames[1])
+    assert out[0].base is not None  # a view, no copy of the scan
+
+
+# ------------------------------------------------------------------------- alignment
+
+def test_decompose_compose_roundtrip():
+    p = Params(tx=0.03, ty=-0.02, rotation=3.0, sx=1.04, sy=0.98, shear=0.01, px=0.02, py=-0.01)
+    H = compose(p, (800, 600))
+    q = decompose(H, (800, 600))
+    for k in p.__dict__:
+        assert abs(getattr(p, k) - getattr(q, k)) < 1e-6, k
+
+
+@pytest.mark.parametrize("method,params", [
+    ("translation", Params(tx=0.03, ty=-0.02)),
+    ("euclidean", Params(tx=0.02, ty=0.01, rotation=2.5)),
+    ("similarity", Params(tx=-0.02, ty=0.015, rotation=-1.5, sx=1.03, sy=1.03)),
+    ("affine", Params(tx=0.01, ty=0.02, rotation=1.0, sx=1.02, sy=0.99, shear=0.015)),
+    ("homography", Params(tx=0.01, ty=-0.01, rotation=1.0, sx=1.01, sy=1.01, px=0.04, py=-0.03)),
+])
+def test_alignment_recovers_known_transform(method, params):
+    ref = scene()
+    size = (ref.shape[1], ref.shape[0])
+    H = compose(params, size)
+    mov = warp(ref, H)
+    res = al.estimate_pair(ref, mov, AlignSettings(method=method))
+    # compare where a grid of points lands
+    pts = np.array([[x, y] for x in (100, 450, 800) for y in (80, 300, 520)], float)
+    err = np.linalg.norm(al.project(res.matrix, pts) - al.project(H, pts), axis=1).max()
+    assert err < 1.0, f"{method}: max error {err:.2f}px"
+    assert res.confidence > 0.9
+
+
+def test_alignment_prefers_background_over_moving_subject():
+    """A big central subject moves differently from the background; background must win."""
+    ref = scene(seed=3)
+    size = (ref.shape[1], ref.shape[0])
+    bg = compose(Params(tx=0.02, ty=0.01), size)
+    mov = warp(ref, bg)
+    subject = scene(360, 300, seed=99)
+    ref = ref.copy()
+    ref[150:450, 270:630] = subject
+    mov = mov.copy()
+    mov[170:470, 330:690] = subject  # subject moved far more than the background
+    res = al.estimate_pair(ref, mov, AlignSettings(method="similarity"))
+    corners = np.array([[60, 60], [840, 60], [60, 540], [840, 540]], float)
+    err = np.linalg.norm(al.project(res.matrix, corners) - al.project(bg, corners), axis=1).max()
+    assert err < 2.0, err
+
+
+def test_constraints_and_strength():
+    size = (800, 600)
+    H = compose(Params(tx=0.2, ty=0.0, rotation=10.0, sx=1.2, sy=1.2), size)
+    s = AlignSettings(max_shift=0.05, max_rotation=2.0, max_scale=0.02, strength=1.0)
+    p = decompose(constrain(H, size, "similarity", s), size)
+    assert abs(p.tx - 0.05) < 1e-9 and abs(p.rotation - 2.0) < 1e-9 and abs(p.sx - 1.02) < 1e-9
+    s.strength = 0.5
+    p = decompose(constrain(H, size, "similarity", s), size)
+    assert abs(p.tx - 0.025) < 1e-9 and abs(p.rotation - 1.0) < 1e-9 and abs(p.sx - 1.01) < 1e-9
+    # translation model drops rotation entirely
+    p = decompose(constrain(H, size, "translation", AlignSettings()), size)
+    assert p.rotation == 0 and p.sx == 1
+
+
+def test_estimate_all_sequential_chain():
+    base = scene(seed=5)
+    size = (base.shape[1], base.shape[0])
+    Hs = [np.eye(3)] + [compose(Params(tx=0.01 * i, ty=-0.007 * i, rotation=0.5 * i), size) for i in (1, 2, 3)]
+    frames = [warp(base, H) for H in Hs]
+    for strategy in ("reference", "sequential"):
+        res = al.estimate_all(frames, AlignSettings(method="euclidean", strategy=strategy))
+        for H, r in zip(Hs, res):
+            pts = np.array([[100, 100], [800, 500]], float)
+            assert np.linalg.norm(al.project(r.matrix, pts) - al.project(H, pts), axis=1).max() < 1.5
+
+
+# ------------------------------------------------------------------------- canvas
+
+def test_auto_crop_is_fully_covered_and_full_keeps_everything():
+    sizes = [(800, 600)] * 4
+    mats = [np.eye(3)] + [compose(Params(tx=0.02 * i, ty=-0.01 * i, rotation=i), (800, 600)) for i in (1, 2, 3)]
+    rect = compute_crop(sizes, mats, (800, 600), CropSettings(mode="auto"))
+    assert coverage(sizes, mats, (800, 600), rect) > 0.999
+    area = (rect[2] - rect[0]) * (rect[3] - rect[1])
+    assert area > 0.6 * 800 * 600  # not an aggressive fixed crop
+    full = compute_crop(sizes, mats, (800, 600), CropSettings(mode="full"))
+    assert full[0] <= 0 and full[1] <= 0 and full[2] >= 800 and full[3] >= 600
+    r169 = compute_crop(sizes, mats, (800, 600), CropSettings(mode="auto", aspect="16:9"))
+    assert abs((r169[2] - r169[0]) / (r169[3] - r169[1]) - 16 / 9) < 0.02
+    assert coverage(sizes, mats, (800, 600), r169) > 0.999
+
+
+def test_identity_crop_keeps_whole_frame():
+    sizes = [(800, 600)] * 4
+    rect = compute_crop(sizes, [np.eye(3)] * 4, (800, 600), CropSettings(mode="auto"))
+    assert rect[2] - rect[0] >= 790 and rect[3] - rect[1] >= 590
+
+
+# ------------------------------------------------------------------------- animation / export
+
+def test_sequences():
+    assert sequence(4, "forward") == [0, 1, 2, 3]
+    assert sequence(4, "reverse") == [3, 2, 1, 0]
+    assert sequence(4, "pingpong") == [0, 1, 2, 3, 2, 1]
+    tl = timeline(4, PlaybackSettings(duration_ms=100, hold_ms=[200, 0, 0, 0]))
+    assert tl[0] == (0, 300) and tl[1] == (1, 100)
+
+
+def _frames(dtype=np.uint8, size=(120, 90)):
+    mv = 65535 if dtype == np.uint16 else 255
+    out = []
+    for i in range(4):
+        f = np.zeros((size[1], size[0], 4), dtype)
+        f[:, :, i % 3] = mv
+        f[:, :, 3] = mv
+        out.append(f)
+    return out
+
+
+@pytest.mark.skipif(not ffmpeg_path(), reason="ffmpeg not available")
+def test_mp4_and_gif_timing(tmp_path):
+    frames = _frames(size=(121, 91))  # odd sizes must still encode
+    tl = timeline(4, PlaybackSettings(duration_ms=150, mode="pingpong"))
+    p = export_animation(frames, tl, tmp_path / "a.mp4", ExportSettings(format="mp4_h264"), video_repeats=2)
+    probe = subprocess.run([ffmpeg_path().replace("ffmpeg", "ffprobe"), "-v", "error", "-count_frames",
+                            "-show_entries", "stream=nb_read_frames,width,height", "-of", "csv=p=0", p],
+                           capture_output=True, text=True)
+    if probe.returncode == 0 and probe.stdout.strip():
+        w, h, n = probe.stdout.strip().split(",")
+        assert (int(w), int(h)) == (120, 90)
+        assert int(n) == 2 * 6 * 3  # 2 repeats x 6 pingpong frames x 3 frames at 20 fps
+    g = export_animation(frames, tl, tmp_path / "a.gif", ExportSettings(format="gif"), loop_count=0)
+    im = Image.open(g)
+    durs = []
+    for k in range(im.n_frames):
+        im.seek(k)
+        durs.append(im.info["duration"])
+    assert durs == [150] * 6 and im.size == (121, 91)
+    # colours survive the palette step
+    im.seek(0)
+    px = np.asarray(im.convert("RGB"))[45, 60]
+    assert px[0] > 240 and px[1] < 15
+
+
+def test_webp_and_16bit_frames(tmp_path):
+    frames = _frames(np.uint16)
+    frames[0][:5, :5, 3] = 0  # some transparency
+    tl = timeline(4, PlaybackSettings(duration_ms=200))
+    w = export_animation(frames, tl, tmp_path / "a.webp", ExportSettings(format="webp", lossless=True))
+    im = Image.open(w)
+    im.load()
+    assert im.n_frames == 4 and im.info["duration"] == 200
+    assert im.mode == "RGBA"
+    paths = export_frames(frames, str(tmp_path / "f"), "x", ExportSettings(frame_format="tiff"))
+    back = load_image(paths[1])
+    assert back.dtype == np.uint16 and back.shape[:2] == (90, 120)
+
+
+# ------------------------------------------------------------------------- project
+
+def test_project_roundtrip_and_session(tmp_path):
+    img, _ = make_grid(gutter=6)
+    scan = tmp_path / "scan.png"
+    save_image(scan, img)
+    s = Session()
+    s.load_scan(str(scan))
+    s.project.adjust_for("BL").dx = 3.0
+    s.run_alignment()
+    out = s.render_full()
+    assert len(out) == 4 and out[0].shape[2] == 4
+    pj = tmp_path / "p.4fs.json"
+    s.project.save(str(pj))
+    p2 = Project.load(str(pj))
+    assert p2.manual["BL"].dx == 3.0 and p2.scan_path == str(scan.resolve())
+    s2 = Session(p2)
+    s2.reload_sources()
+    assert s2.alignment_ready()  # cached alignment restored
+    assert np.allclose(s2.matrices()[1], s.matrices()[1])
